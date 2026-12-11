@@ -1,0 +1,51 @@
+services:
+  setup:
+    build: .
+    image: addrloom:local
+    user: "0:0"
+    command: ["init-demo"]
+    network_mode: none
+    volumes:
+      - auth:/auth
+      - state:/state
+  db:
+    image: postgres:17-alpine
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_DB: sandbox
+      POSTGRES_USER: sandbox
+      POSTGRES_PASSWORD_FILE: /auth/password
+    volumes:
+      - data:/var/lib/postgresql/data
+      - auth:/auth:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sandbox"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  api:
+    image: addrloom:local
+    pull_policy: never
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: sandbox
+      PGDATABASE: sandbox
+      PGSSLMODE: disable
+      LOOM_LISTEN: ":8080"
+    ports:
+      - "127.0.0.1:${LOOM_PORT:-18083}:8080"
+    volumes:
+      - auth:/auth:ro
+      - state:/state:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  auth:
+  data:
+  state:

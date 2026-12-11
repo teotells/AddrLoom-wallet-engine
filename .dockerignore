@@ -1,0 +1,17 @@
+**
+!go.mod
+!go.sum
+!/*.go
+!schema.sql
+!cmd/
+!cmd/loom/
+!cmd/loom/*.go
+!cmd/loomd/
+!cmd/loomd/*.go
+!internal/
+!internal/tron/
+!internal/tron/*.go
+!engine/
+!engine/*.go
+!engine/schema.sql
+**/*_test.go

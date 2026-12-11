@@ -1,0 +1,936 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "AddrLoom wallet API",
+    "version": "1.0.0",
+    "description": "Private backend API. Each credential is scoped to the entire instance."
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Check database connectivity",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      }
+    },
+    "/v1/status": {
+      "get": {
+        "summary": "Inspect worker status",
+        "parameters": [],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      }
+    },
+    "/v1/wallets/{owner}": {
+      "put": {
+        "summary": "Get or assign an address",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "AppKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Assignment"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      },
+      "get": {
+        "summary": "Read wallet balances",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "AppKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Wallet"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      }
+    },
+    "/v1/wallets/{owner}/rotate": {
+      "post": {
+        "summary": "Rotate a deposit address",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Assignment"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Expected": {
+                    "type": "string"
+                  },
+                  "Reason": {
+                    "type": "string"
+                  },
+                  "Actor": {
+                    "type": "string"
+                  },
+                  "Target": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Expected",
+                  "Reason",
+                  "Actor"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operations/{id}": {
+      "get": {
+        "summary": "Read an operation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "AppKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "summary": "Poll state changes",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "AppKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Event"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      }
+    },
+    "/v1/withdrawals": {
+      "post": {
+        "summary": "Reserve a withdrawal",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "AppKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Owner": {
+                    "type": "string"
+                  },
+                  "Destination": {
+                    "type": "string"
+                  },
+                  "Amount": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]*$"
+                  }
+                },
+                "required": [
+                  "Owner",
+                  "Destination",
+                  "Amount"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/treasury": {
+      "post": {
+        "summary": "Move treasury funds",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Kind": {
+                    "type": "string",
+                    "enum": [
+                      "cold",
+                      "refill"
+                    ]
+                  },
+                  "Amount": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]*$"
+                  }
+                },
+                "required": [
+                  "Kind",
+                  "Amount"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operations/{id}/review": {
+      "post": {
+        "summary": "Record a manual decision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Decision": {
+                    "type": "string",
+                    "enum": [
+                      "approve",
+                      "reject"
+                    ]
+                  },
+                  "Evidence": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Decision",
+                  "Evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/demo/deposits": {
+      "post": {
+        "summary": "Simulate a deposit in demo mode",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Owner": {
+                    "type": "string"
+                  },
+                  "Amount": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]*$"
+                  }
+                },
+                "required": [
+                  "Owner",
+                  "Amount"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operations/{id}/renew": {
+      "post": {
+        "summary": "Renew an expired plan after reconciliation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Expected": {
+                    "type": "string"
+                  },
+                  "Evidence": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Expected",
+                  "Evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operations/{id}/plan": {
+      "get": {
+        "summary": "Fetch the signing plan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Plan"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      }
+    },
+    "/v1/operations/{id}/signature": {
+      "post": {
+        "summary": "Submit a signed transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Signature": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{130}$"
+                  }
+                },
+                "required": [
+                  "Signature"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "AppKey": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "OpsKey": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Health": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "additionalProperties": false
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "height": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_block": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "free": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pending": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        },
+        "required": [
+          "mode",
+          "height",
+          "last_block",
+          "paused",
+          "free",
+          "pending"
+        ],
+        "additionalProperties": false
+      },
+      "Assignment": {
+        "type": "object",
+        "properties": {
+          "Address": {
+            "type": "string"
+          },
+          "Previous": {
+            "type": "string"
+          },
+          "Owner": {
+            "type": "string"
+          },
+          "RequestID": {
+            "type": "string"
+          },
+          "Height": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "Hash": {
+            "type": "string"
+          },
+          "IssuedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "Current": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "Address",
+          "Previous",
+          "Owner",
+          "RequestID",
+          "Height",
+          "Hash",
+          "IssuedAt",
+          "Current"
+        ],
+        "additionalProperties": false
+      },
+      "Wallet": {
+        "type": "object",
+        "properties": {
+          "Address": {
+            "type": "string"
+          },
+          "Available": {
+            "type": "string",
+            "pattern": "^[0-9]+$"
+          },
+          "Reserved": {
+            "type": "string",
+            "pattern": "^[0-9]+$"
+          }
+        },
+        "required": [
+          "Address",
+          "Available",
+          "Reserved"
+        ],
+        "additionalProperties": false
+      },
+      "Operation": {
+        "type": "object",
+        "properties": {
+          "ID": {
+            "type": "string"
+          },
+          "Kind": {
+            "type": "string"
+          },
+          "Reference": {
+            "type": "string"
+          },
+          "Owner": {
+            "type": "string"
+          },
+          "Source": {
+            "type": "string"
+          },
+          "Destination": {
+            "type": "string"
+          },
+          "Amount": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "Fee": {
+            "type": "string",
+            "pattern": "^[0-9]+$"
+          },
+          "State": {
+            "type": "string"
+          },
+          "Decision": {
+            "type": "string"
+          },
+          "Evidence": {
+            "type": "string"
+          },
+          "TxID": {
+            "type": "string"
+          },
+          "Created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "Updated": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "ID",
+          "Kind",
+          "Reference",
+          "Owner",
+          "Source",
+          "Destination",
+          "Amount",
+          "Fee",
+          "State",
+          "Decision",
+          "Evidence",
+          "TxID",
+          "Created",
+          "Updated"
+        ],
+        "additionalProperties": false
+      },
+      "Event": {
+        "type": "object",
+        "properties": {
+          "Seq": {
+            "type": "string",
+            "pattern": "^[0-9]+$"
+          },
+          "ID": {
+            "type": "string"
+          },
+          "State": {
+            "type": "string"
+          },
+          "At": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "Seq",
+          "ID",
+          "State",
+          "At"
+        ],
+        "additionalProperties": false
+      },
+      "Plan": {
+        "type": "object",
+        "properties": {
+          "ID": {
+            "type": "string"
+          },
+          "Genesis": {
+            "type": "string"
+          },
+          "Token": {
+            "type": "string"
+          },
+          "Source": {
+            "type": "string"
+          },
+          "Destination": {
+            "type": "string"
+          },
+          "Block": {
+            "type": "string"
+          },
+          "Amount": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "Timestamp": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "FeeLimit": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "ID",
+          "Genesis",
+          "Token",
+          "Source",
+          "Destination",
+          "Block",
+          "Amount",
+          "Timestamp",
+          "FeeLimit"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}
