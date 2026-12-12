@@ -290,6 +290,17 @@ func (s *Service) Work(ctx context.Context) error {
 		default:
 			e = s.prepare(ctx, o)
 		}
+		var failure *string
+		if e != nil {
+			c := code(e)
+			failure = &c
+		}
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_, storeErr := s.DB.Exec(save, `INSERT INTO loom.work_results VALUES($1,$2,clock_timestamp()) ON CONFLICT(operation) DO UPDATE SET error_code=excluded.error_code,attempted=excluded.attempted`, o.ID, failure)
+		cancel()
+		if storeErr != nil {
+			return storeErr
+		}
 		if e != nil {
 			LogFailure(ctx, "work", o.ID, e)
 			problem = e

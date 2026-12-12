@@ -16,3 +16,4 @@
 !engine/schema.sql
 !engine/upgrade.sql
 **/*_test.go
+!engine/coverage.sql

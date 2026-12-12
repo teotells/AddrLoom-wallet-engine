@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +39,7 @@ func expect(t *testing.T, ok bool) {
 }
 
 type rpc struct {
+	accept                     string
 	blocked, unblock           chan struct{}
 	compromised                string
 	t                          *testing.T
@@ -91,6 +93,10 @@ func (m *rpc) RoundTrip(req *http.Request) (*http.Response, error) {
 		var x struct{ Transaction string }
 		must(m.t, json.NewDecoder(req.Body).Decode(&x))
 		m.sent = append(m.sent, x.Transaction)
+		if m.accept != "" {
+			response = map[string]any{"result": true, "txid": m.accept}
+			break
+		}
 		return nil, context.DeadlineExceeded
 	case "/risk":
 		id := req.Header.Get("Idempotency-Key")
@@ -172,6 +178,7 @@ func TestFinalityAndRetry(t *testing.T) {
 	defer k.Zero()
 	c.Hot = tron.Address(k.PubKey())
 	c.Mode = "live"
+	c.MonotonicFinalized = true
 	c.Energy, c.Bandwidth, c.FeeLimit = 100, 100, 100
 	c.Network.Nodes = [2]addrloom.Node{{URL: "https://a.invalid"}, {URL: "https://b.invalid"}}
 	c.RiskURL, c.RiskKey = "https://check.invalid/risk", random()
@@ -258,14 +265,16 @@ func TestFinalityAndRetry(t *testing.T) {
 	must(t, e)
 	path := filepath.Join(t.TempDir(), "plan")
 	must(t, os.WriteFile(path, raw, 0600))
-	sign := func(expected string) ([]byte, error) {
-		cmd := exec.Command(filepath.Join(d, "loomsign"), path, expected)
+	sign := func(expected, genesis string) ([]byte, error) {
+		cmd := exec.Command(filepath.Join(d, "loomsign"), path, expected, genesis)
 		cmd.Stdin = strings.NewReader(hex.EncodeToString(k.Serialize()))
 		return cmd.Output()
 	}
-	_, e = sign(random())
+	_, e = sign(random(), c.Network.Genesis)
 	expect(t, e != nil)
-	out, e := sign(id)
+	_, e = sign(id, random())
+	expect(t, e != nil)
+	out, e := sign(id, c.Network.Genesis)
 	must(t, e)
 	var signed struct{ Signature string }
 	must(t, json.Unmarshal(out, &signed))
@@ -275,6 +284,14 @@ func TestFinalityAndRetry(t *testing.T) {
 	expect(t, e != nil)
 	must(t, s.submit(ctx, w.ID, signed.Signature))
 	expect(t, errors.Is(s.renew(ctx, w.ID, id, "early"), conflict))
+	s.Record(ctx, "reconcile", nil, unsafe)
+	expect(t, errors.Is(s.broadcast(ctx, w.ID), conflict) && len(m.sent) == 0)
+	recovered, e := s.Reconcile(ctx)
+	must(t, e)
+	s.Record(ctx, "reconcile", recovered, nil)
+	// Restore the retry clock after deliberately testing a denied manual attempt.
+	_, e = db.Exec(ctx, "UPDATE loom.operations SET last_send=NULL WHERE id=$1", w.ID)
+	must(t, e)
 	// The first Work must send immediately. Stall its RPC while another
 	// withdrawal reserves funds, then reject that independent request.
 	entered := make(chan struct{})
@@ -316,6 +333,12 @@ func TestFinalityAndRetry(t *testing.T) {
 	expect(t, zero)
 	_, e = db.Exec(ctx, "DELETE FROM loom.moves")
 	expect(t, e != nil)
+	refresh := func() {
+		report, e := s.Reconcile(ctx)
+		must(t, e)
+		s.Record(ctx, "reconcile", report, nil)
+	}
+	refresh()
 	// A confirmed contract failure releases exactly the outstanding reservation.
 	bad, e := s.send(ctx, "withdraw", "owner", "failed", dest, 50)
 	must(t, e)
@@ -382,7 +405,7 @@ func TestFinalityAndRetry(t *testing.T) {
 		return w.Code
 	}
 	s.Record(ctx, "scan", true, nil)
-	expect(t, request("/ready", "") == 200)
+	expect(t, request("/ready", "") == 503) // new receipts revoke previous permit
 	expect(t, request("/v1/wallets/owner", c.AppKey) == 409)
 	m.compromised = ""
 	expect(t, request("/v1/wallets/owner", c.AppKey) == 409)
@@ -417,6 +440,7 @@ func TestRenewal(t *testing.T) {
 	defer db.Close()
 	c := DemoConfig()
 	c.Mode = "live"
+	c.MonotonicFinalized = true
 	c.Hot, c.Cold, c.Network.Token = tron.Encode(bytes.Repeat([]byte{1}, 20)), tron.Encode(bytes.Repeat([]byte{2}, 20)), tron.Encode(bytes.Repeat([]byte{3}, 20))
 	c.Network.Genesis, c.Anchor.Hash = topic("test"), topic("anchor")
 	s := Service{DB: db, Config: c}
@@ -454,4 +478,93 @@ func TestTronWebVectors(t *testing.T) {
 		must(t, e)
 		expect(t, wire == v.Wire)
 	}
+}
+
+// A burst from one hot account. Use the actual signer, worker and scanner,
+// but synthetic finality and no sleep between polling cycles.
+func TestHotCycle(t *testing.T) {
+	dir := os.Getenv("ADDRLOOM_TEST_DIR")
+	if os.Getenv("PGDATABASE") != "hotcheck" || os.Getenv("PGUSER") != "loom_app" || !strings.HasPrefix(dir, "/tmp/addrloom.") || os.Getenv("PGHOST") != dir {
+		t.Skip("run scripts/verify.sh")
+	}
+	ctx := t.Context()
+	db, e := pgxpool.New(ctx, "")
+	must(t, e)
+	defer db.Close()
+	c := DemoConfig()
+	key, e := secp256k1.GeneratePrivateKey()
+	must(t, e)
+	defer key.Zero()
+	c.Hot = tron.Address(key.PubKey())
+	c.Mode = "live"
+	c.MonotonicFinalized = true
+	c.Energy, c.Bandwidth, c.FeeLimit = 1, 1, 1
+	c.Network.Nodes = [2]addrloom.Node{{URL: "https://a.invalid"}, {URL: "https://b.invalid"}}
+	m := &rpc{t: t, height: 1, stamp: c.Anchor.Time.UnixMilli(), hash: c.Anchor.Hash, genesis: c.Network.Genesis}
+	c.Network.Client = &http.Client{Transport: m}
+	s := &Service{DB: db, Config: c}
+	must(t, s.Start(ctx))
+	_, e = addrloom.GetOrCreate(ctx, db, "demo", "owner", func(context.Context, string, string) (addrloom.Checkpoint, error) { return c.Anchor, nil })
+	must(t, e)
+	_, e = db.Exec(ctx, `WITH d AS (INSERT INTO loom.operations(kind,reference,owner_id,source,destination,amount,fee,state)
+ VALUES('deposit','seed','owner','ext','dest',1000,0,'credited') RETURNING id)
+ INSERT INTO loom.moves SELECT id,'credit','chain','available/owner',1000 FROM d`)
+	must(t, e)
+	const count = 20
+	recipient := demoAddress()
+	for i := range count {
+		o, e := s.send(ctx, "withdraw", "owner", fmt.Sprint(i), recipient, 10)
+		must(t, e)
+		_, e = s.decide(ctx, o.ID, "approve", "case", false)
+		must(t, e)
+	}
+	path := filepath.Join(t.TempDir(), "plan")
+	var cycles, signs []int64
+	for i := range count {
+		report, e := s.Reconcile(ctx)
+		must(t, e)
+		s.Record(ctx, "reconcile", report, nil)
+		start := time.Now()
+		must(t, s.Work(ctx))
+		var p Plan
+		var txid string
+		must(t, db.QueryRow(ctx, "SELECT plan,txid FROM loom.operations WHERE state='signing'").Scan(&p, &txid))
+		if i == 0 {
+			for range 3 {
+				must(t, s.Work(ctx))
+			}
+			var waiting int
+			must(t, db.QueryRow(ctx, "SELECT count(*) FROM loom.operations WHERE state='ready'").Scan(&waiting))
+			expect(t, waiting == count-1 && len(m.sent) == 0)
+		}
+		raw, e := json.Marshal(p)
+		must(t, e)
+		must(t, os.WriteFile(path, raw, 0600))
+		cmd := exec.CommandContext(ctx, filepath.Join(dir, "loomsign"), path, txid, c.Network.Genesis)
+		cmd.Stdin = strings.NewReader(hex.EncodeToString(key.Serialize()))
+		started := time.Now()
+		data, e := cmd.Output()
+		must(t, e)
+		signs = append(signs, time.Since(started).Milliseconds())
+		var signed struct{ Signature string }
+		must(t, json.Unmarshal(data, &signed))
+		must(t, s.submit(ctx, p.ID, signed.Signature))
+		m.accept = txid
+		must(t, s.Work(ctx))
+		m.height++
+		m.parent, m.hash = m.hash, random()
+		m.stamp = time.Now().UnixMilli()
+		m.r = receipt{ID: txid, BlockNumber: m.height, Log: []eventLog{event(c.Network.Token, c.Hot, recipient, 10)}}
+		m.r.Receipt.Result = "SUCCESS"
+		advanced, e := s.Scan(ctx)
+		must(t, e)
+		expect(t, advanced)
+		cycles = append(cycles, time.Since(start).Milliseconds())
+	}
+	var n int
+	must(t, db.QueryRow(ctx, "SELECT count(*) FROM loom.operations WHERE state='confirmed'").Scan(&n))
+	expect(t, n == count && len(m.sent) == count)
+	slices.Sort(cycles)
+	slices.Sort(signs)
+	t.Logf("synthetic 20-payment burst cycle p95=%dms p99=%dms signer p95=%dms p99=%dms", cycles[18], cycles[19], signs[18], signs[19])
 }

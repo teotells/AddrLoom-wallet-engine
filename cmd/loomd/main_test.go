@@ -20,6 +20,7 @@ func (b blocked) Work(ctx context.Context) error {
 	return ctx.Err()
 }
 func (b blocked) Reconcile(ctx context.Context) (any, error) { <-ctx.Done(); return nil, ctx.Err() }
+func (b blocked) CoverageDue(context.Context) bool           { return false }
 func (b blocked) Record(context.Context, string, any, error) {}
 
 func TestIndependentWorkerShutdown(t *testing.T) {

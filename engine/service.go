@@ -39,6 +39,9 @@ func DemoConfig() Config {
 
 func (s *Service) validate() error {
 	c := s.Config
+	if c.SnapshotPath != "" && c.SnapshotPath != "/addrloom/v1/snapshot" {
+		return invalid
+	}
 	if !hashOK(c.AppKey) || !hashOK(c.OpsKey) || c.AppKey == c.OpsKey || !tron.ID.MatchString(c.Network.Pool) || !hashOK(c.Network.Genesis) || !hashOK(c.Anchor.Hash) || c.Anchor.Height < 1 || c.Anchor.Time.IsZero() || c.Anchor.Time.After(time.Now().Add(15*time.Second)) {
 		return invalid
 	}
@@ -135,7 +138,7 @@ func (s *Service) Start(ctx context.Context) error {
 	identity := strings.Join([]string{s.Mode, s.Network.Genesis, s.Network.Token, s.Hot, s.Cold, s.Anchor.Hash, fmt.Sprint(s.Anchor.Height)}, "/")
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		// Fail startup on an unmigrated schema before serving any request.
-		if _, e := tx.Exec(ctx, "SELECT last_send FROM loom.operations,loom.returns LIMIT 0"); e != nil {
+		if _, e := tx.Exec(ctx, "SELECT last_send,origin FROM loom.operations,loom.coverage LIMIT 0"); e != nil {
 			return e
 		}
 		var matches bool

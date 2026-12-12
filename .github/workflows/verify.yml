@@ -1,5 +1,10 @@
 name: verify
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
 permissions:
   contents: read
 jobs:
@@ -11,10 +16,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: |
+      - name: Check Go dependencies
+        run: |
+          go mod verify
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Test daemon, migrations, ledger and recovery
+        run: |
           sudo apt-get update
           sudo apt-get install -y age postgresql-16
           PGBIN=/usr/lib/postgresql/16/bin bash scripts/verify.sh
-      - run: |
+      - name: Compare TronWeb vectors
+        run: |
           npm install --prefix "$RUNNER_TEMP/vectors" --ignore-scripts tronweb@6.5.2
           NODE_PATH="$RUNNER_TEMP/vectors/node_modules" node scripts/vectors.cjs | diff -u engine/testdata/tronweb.json -
+      - name: Build and restart the Compose sandbox
+        run: bash scripts/compose-check.sh

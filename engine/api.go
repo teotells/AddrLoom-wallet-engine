@@ -121,7 +121,7 @@ func (s *Service) Handler() http.Handler {
  AND ($1='observe' OR EXISTS(SELECT FROM loom.health WHERE stage='work' AND success>now()-interval '90 seconds' AND failure IS NULL))
  AND ($1='demo' OR (b.stamp>now()-interval '2 minutes'
  AND EXISTS(SELECT FROM loom.health WHERE stage='scan' AND success>now()-interval '90 seconds' AND failure IS NULL)
- AND EXISTS(SELECT FROM loom.health WHERE stage='reconcile' AND success>now()-interval '6 minutes' AND failure IS NULL AND report->>'Deficit'='false')))
+ AND (SELECT state='healthy' FROM loom.coverage)))
  FROM loom.chain c JOIN addrloom.pools p ON c.pool=p.name JOIN loom.blocks b ON b.height=c.height`, s.Mode).Scan(&ready)
 		if e == nil && !ready {
 			e = unsafe
@@ -132,7 +132,12 @@ func (s *Service) Handler() http.Handler {
 		var out json.RawMessage
 		err := s.DB.QueryRow(r.Context(), `SELECT jsonb_build_object('mode',$1::text,'height',c.height,'last_block',b.stamp,'paused',p.paused,
     'free',(SELECT count(*) FROM addrloom.slots WHERE pool=c.pool AND state='free'),
-    'workers',(SELECT jsonb_object_agg(stage,to_jsonb(h)-'stage') FROM loom.health h),
+    'coverage',(SELECT state FROM loom.coverage),
+ 'reconcile_started',(SELECT started FROM loom.fence),
+ 'unknown_broadcasts',(SELECT count(DISTINCT b.operation) FROM loom.broadcasts b JOIN loom.operations o ON b.operation=o.id AND b.txid=o.txid WHERE o.state='submitted' AND (b.outcome IS NULL OR b.outcome='unknown')),
+ 'work_errors',(SELECT count(*) FROM loom.work_results w JOIN loom.operations o ON o.id=w.operation WHERE w.error_code IS NOT NULL AND o.state IN ('submitted','resources','ready','review')),
+ 'oldest_withdrawal_seconds',(SELECT extract(epoch from now()-min(created))::bigint FROM loom.operations WHERE kind='withdraw' AND state IN ('review','ready','resources','signing','submitted')),
+ 'workers',(SELECT jsonb_object_agg(stage,to_jsonb(h)-'stage') FROM loom.health h),
  'quarantined',(SELECT count(*) FROM loom.quarantine),
  'oversize',(SELECT count(*) FROM loom.oversize WHERE txid||'.'||log_index NOT IN (SELECT reference FROM loom.returns)),
  'unmatched_outflows',(SELECT count(*) FROM loom.outflows WHERE txid NOT IN (SELECT txid FROM loom.returns)),

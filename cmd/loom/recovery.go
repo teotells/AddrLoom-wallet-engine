@@ -68,8 +68,8 @@ func changeTreasury(ctx context.Context, db *pgxpool.Pool, pool, oldHot, oldCold
 func recordReturn(ctx context.Context, db *pgxpool.Pool, pool, reference, txid, evidence string) error {
 	return maintenance(ctx, db, pool, evidence, func(tx pgx.Tx) error {
 		tag, e := tx.Exec(ctx, `WITH deposits AS (
- SELECT reference,source,destination,amount,height FROM loom.operations JOIN loom.deposit_blocks ON id=operation WHERE kind='deposit' AND state IN ('held','rejected')
- UNION ALL SELECT txid||'.'||log_index,source,destination,amount,height FROM loom.oversize)
+ SELECT reference,source,destination,amount,height FROM loom.operations JOIN loom.deposit_blocks ON id=operation WHERE kind='deposit' AND origin='external' AND state IN ('held','rejected')
+ UNION ALL SELECT txid||'.'||log_index,source,destination,amount,height FROM loom.oversize WHERE origin='external')
  INSERT INTO loom.returns(reference,txid,log_index,evidence)
  SELECT d.reference,o.txid,o.log_index,$3 FROM deposits d JOIN loom.outflows o
  ON d.source=o.destination AND d.destination=o.source AND d.amount=o.amount

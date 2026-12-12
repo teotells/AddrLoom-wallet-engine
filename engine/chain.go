@@ -282,7 +282,7 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, b batch) error {
 			known[address] = true
 		}
 		for _, t := range all {
-			if known[t.From] {
+			if known[t.From] || t.From == s.Hot || t.From == s.Cold {
 				_, e = tx.Exec(ctx, `INSERT INTO loom.outflows
  SELECT $1::text,$2::integer,$3::bigint,$4::text,$5::text,$6::text::numeric
  WHERE NOT EXISTS(SELECT FROM loom.operations WHERE kind<>'deposit' AND txid=$1)`, t.TxID, t.Index, b.Tip.Height, t.From, t.To, t.Amount.String())
@@ -292,7 +292,7 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, b batch) error {
 			}
 			if known[t.To] {
 				if !t.Amount.IsInt64() {
-					if _, e = tx.Exec(ctx, "INSERT INTO loom.oversize VALUES($1,$2,$3,$4,$5,$6::text::numeric)", t.TxID, t.Index, b.Tip.Height, t.From, t.To, t.Amount.String()); e != nil {
+					if _, e = tx.Exec(ctx, "INSERT INTO loom.oversize(txid,log_index,height,source,destination,amount) VALUES($1,$2,$3,$4,$5,$6::text::numeric)", t.TxID, t.Index, b.Tip.Height, t.From, t.To, t.Amount.String()); e != nil {
 						return e
 					}
 					continue

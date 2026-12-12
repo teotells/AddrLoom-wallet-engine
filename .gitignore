@@ -24,3 +24,6 @@ secrets/
 !engine/testdata/tronweb.json
 !scripts/vectors.cjs
 !.github/workflows/verify.yml
+!engine/coverage.sql
+!scripts/require-verify.json
+!scripts/legacy.sql

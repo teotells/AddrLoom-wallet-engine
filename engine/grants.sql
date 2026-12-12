@@ -10,3 +10,5 @@ GRANT INSERT ON loom.oversize, loom.quarantine, loom.attempts, loom.retries, loo
 GRANT UPDATE (outcome) ON loom.broadcasts TO loom_app;
 GRANT UPDATE (success,failure,error_code,report) ON loom.health TO loom_app;
 GRANT INSERT ON loom.outflows, loom.deposit_blocks TO loom_app;
+GRANT UPDATE(revision,risk,ticket,started) ON loom.fence TO loom_app;
+GRANT INSERT,UPDATE(error_code,attempted) ON loom.work_results TO loom_app;

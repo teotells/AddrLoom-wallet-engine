@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -63,6 +64,7 @@ type jobs interface {
 	Work(context.Context) error
 	Reconcile(context.Context) (any, error)
 	Record(context.Context, string, any, error)
+	CoverageDue(context.Context) bool
 }
 
 func worker(ctx context.Context, mode string, s jobs) {
@@ -85,10 +87,24 @@ func worker(ctx context.Context, mode string, s jobs) {
 						delay = 50 * time.Millisecond
 					}
 				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
+				if stage == "reconcile" && err != nil {
+					delay = 5 * time.Second
+				}
+				until := time.Now().Add(delay)
+				for delay > 0 {
+					wait := delay
+					if stage == "reconcile" && err == nil {
+						wait = min(wait, 2*time.Second)
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(wait):
+					}
+					delay = time.Until(until)
+					if stage == "reconcile" && err == nil && delay > 0 && s.CoverageDue(ctx) {
+						break
+					}
 				}
 			}
 		})
@@ -165,7 +181,7 @@ func run() error {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	srv := http.Server{Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	srv := http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	done := make(chan struct{})
 	go func() { worker(ctx, s.Mode, s); close(done) }()
 	defer func() { stop(); <-done }()

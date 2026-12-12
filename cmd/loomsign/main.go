@@ -16,7 +16,7 @@ import (
 )
 
 func run() bool {
-	if len(os.Args) != 3 {
+	if len(os.Args) != 4 {
 		return false
 	}
 	var plan engine.Plan
@@ -25,7 +25,7 @@ func run() bool {
 		return false
 	}
 	d, err := plan.Digest()
-	if err != nil || hex.EncodeToString(d[:]) != os.Args[2] || plan.Timestamp > time.Now().UnixMilli()+15000 || plan.Timestamp+600000 <= time.Now().UnixMilli() {
+	if plan.Genesis != os.Args[3] || err != nil || hex.EncodeToString(d[:]) != os.Args[2] || plan.Timestamp > time.Now().UnixMilli()+15000 || plan.Timestamp+600000 <= time.Now().UnixMilli() {
 		return false
 	}
 	// A batch is streamed directly from the offline decryptor.
@@ -56,7 +56,7 @@ func run() bool {
 		}
 		k.Zero()
 	}
-	if scanner.Err() != nil || selected == "" {
+	if scanner.Err() != nil || selected == "" || plan.Timestamp+600000 <= time.Now().UnixMilli() {
 		return false
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]string{"signature": selected}) == nil
@@ -64,7 +64,7 @@ func run() bool {
 
 func main() {
 	if !run() {
-		fmt.Fprintln(os.Stderr, "expected loomsign PLAN_FILE APPROVED_TXID with matching unexpired plan and private input")
+		fmt.Fprintln(os.Stderr, "expected loomsign PLAN_FILE APPROVED_TXID APPROVED_GENESIS with matching unexpired plan and private input")
 		os.Exit(1)
 	}
 }

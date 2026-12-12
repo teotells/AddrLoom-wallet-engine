@@ -43,8 +43,29 @@ func LogFailure(ctx context.Context, stage, id string, e error) {
 }
 
 func (s *Service) Record(ctx context.Context, stage string, report any, err error) {
+	if stage == "reconcile" && err == nil {
+		r, ok := report.(Report)
+		if !ok {
+			err = unsafe
+		} else {
+			save, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			err = s.write(save, func(tx pgx.Tx) error {
+				if e := r.check(save, tx); e != nil {
+					return e
+				}
+				_, e := tx.Exec(save, `INSERT INTO loom.health(stage,success,report) VALUES('reconcile',clock_timestamp(),$1)
+ ON CONFLICT(stage) DO UPDATE SET success=excluded.success,report=excluded.report,failure=NULL,error_code=NULL`, r)
+				return e
+			})
+			if err == nil {
+				return
+			}
+		}
+	}
 	var failure *string
 	if err != nil {
+		report = nil
 		c := code(err)
 		failure = &c
 		LogFailure(ctx, stage, "", err)
@@ -78,6 +99,13 @@ type accountInfo struct {
 func (s *Service) permissions(ctx context.Context, node addrloom.Node, address string) (bool, error) {
 	var raw map[string]json.RawMessage
 	if s.post(ctx, node, "/walletsolidity/getaccount", map[string]any{"visible": true, "address": address}, &raw) != nil {
+		return false, unsafe
+	}
+	return s.checkPermissions(ctx, address, raw)
+}
+
+func (s *Service) checkPermissions(ctx context.Context, address string, raw map[string]json.RawMessage) (bool, error) {
+	if raw == nil {
 		return false, unsafe
 	}
 	if len(raw) == 0 {
@@ -179,9 +207,7 @@ func (s *Service) canPay(ctx context.Context, tx pgx.Tx, source string) error {
 		return e
 	}
 	var healthy bool
-	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM loom.health WHERE stage='reconcile' AND report->>'Deficit'='false'
- AND success>clock_timestamp()-interval '6 minutes')
- AND NOT EXISTS(SELECT FROM loom.quarantine WHERE address IN ($1,$2))`, s.Hot, s.Cold).Scan(&healthy); e != nil {
+	if e := tx.QueryRow(ctx, "SELECT state='healthy' FROM loom.coverage").Scan(&healthy); e != nil {
 		return e
 	}
 	if !healthy {
@@ -207,70 +233,6 @@ func (s *Service) tokenBalance(ctx context.Context, node addrloom.Node, address 
 	return v, nil
 }
 
-type Report struct {
-	Assets, Hot, Cold, Available, Reserved, Fees, Uncredited, InFlight, Surplus string
-	Deficit                                                                     bool
-	Height                                                                      int64
-}
-
-// Reconcile samples both providers and compares controlled balances with
-// a single ledger snapshot. The report is conservative while receipts lag.
-func (s *Service) Reconcile(ctx context.Context) (any, error) {
-	var r Report
-	var addresses []string
-	e := s.DB.QueryRow(ctx, `SELECT height,
- ARRAY(SELECT address FROM addrloom.slots WHERE pool=$1 AND (owner_id IS NOT NULL OR address IN (SELECT destination FROM loom.oversize UNION SELECT destination FROM loom.operations WHERE kind='deposit'))),
- coalesce(sum(units) FILTER(WHERE account LIKE 'available/%'),0)::text,
- coalesce(sum(units) FILTER(WHERE account LIKE 'reserved/%'),0)::text,
- coalesce(sum(units) FILTER(WHERE account='fees'),0)::text,
- ((SELECT coalesce(sum(amount),0) FROM loom.operations WHERE kind='deposit' AND state IN ('review','held','rejected') AND reference NOT IN (SELECT reference FROM loom.returns))+
- (SELECT coalesce(sum(amount),0) FROM loom.oversize WHERE txid||'.'||log_index NOT IN (SELECT reference FROM loom.returns)))::text,
- (SELECT coalesce(sum(amount),0)::text FROM loom.operations WHERE state IN ('signing','submitted'))
- FROM loom.chain LEFT JOIN loom.balances ON true GROUP BY height`, s.Network.Pool).Scan(&r.Height, &addresses, &r.Available, &r.Reserved, &r.Fees, &r.Uncredited, &r.InFlight)
-	if e != nil {
-		return nil, e
-	}
-	total := new(big.Int)
-	for _, address := range append([]string{s.Hot, s.Cold}, addresses...) {
-		e = s.custody(ctx, address)
-		if errors.Is(e, conflict) {
-			continue
-		}
-		if e != nil {
-			return nil, e
-		}
-		a, e := s.tokenBalance(ctx, s.Network.Nodes[0], address)
-		if e != nil {
-			return nil, e
-		}
-		b, e := s.tokenBalance(ctx, s.Network.Nodes[1], address)
-		if e != nil || a.Cmp(b) != 0 {
-			return nil, unsafe
-		}
-		total.Add(total, a)
-		if address == s.Hot {
-			r.Hot = a.String()
-		}
-		if address == s.Cold {
-			r.Cold = a.String()
-		}
-	}
-	r.Assets = total.String()
-	for _, amount := range []string{r.Available, r.Reserved, r.Uncredited} {
-		n, ok := new(big.Int).SetString(amount, 10)
-		if !ok || n.Sign() < 0 {
-			return nil, unsafe
-		}
-		total.Sub(total, n)
-	}
-	r.Surplus = total.String()
-	r.Deficit = total.Sign() < 0 || r.Hot == "" || r.Cold == ""
-	if r.Deficit {
-		slog.Error("asset reconciliation failed", "block_height", r.Height, "error_code", "deficit_or_custody")
-	}
-	return r, nil
-}
-
 func (s *Service) checkWallet(ctx context.Context, owner, address string) error {
 	if err := s.custody(ctx, address); err != nil {
 		return err
@@ -283,4 +245,13 @@ func (s *Service) checkWallet(ctx context.Context, owner, address string) error 
 		return conflict
 	}
 	return nil
+}
+
+// CoverageDue wakes the periodic pass early after relevant receipts.
+func (s *Service) CoverageDue(ctx context.Context) bool {
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var due bool
+	err := s.DB.QueryRow(short, "SELECT state IN ('unknown','stale') FROM loom.coverage").Scan(&due)
+	return err != nil || due
 }

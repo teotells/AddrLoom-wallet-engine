@@ -21,9 +21,16 @@ var baseSchema string
 //go:embed upgrade.sql
 var upgrade string
 
-var Schema = baseSchema + upgrade
+//go:embed coverage.sql
+var coverageSchema string
+
+var Schema = baseSchema + upgrade + coverageSchema
 
 type Config struct {
+	// Enable native snapshots only on verified monotonic, non-load-balanced backends.
+	MonotonicFinalized bool
+	// Optional batch adapter on each provider. Native reads require a stable finalized tip.
+	SnapshotPath                                      string
 	Mode, AppKey, OpsKey                              string
 	Network                                           addrloom.Network
 	Hot, Cold                                         string
@@ -252,7 +259,7 @@ func (s *Service) receive(ctx context.Context, tx pgx.Tx, tip addrloom.Checkpoin
 	state := "held"
 	if valid && owner != "" && t.Amount >= s.Minimum && t.Amount > s.DepositFee && t.From != s.Hot && t.From != s.Cold {
 		var internal bool
-		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM addrloom.slots WHERE address=$1) OR EXISTS(SELECT FROM loom.treasury_changes WHERE $1 IN (split_part(old_identity,'/',4),split_part(old_identity,'/',5)))", t.From).Scan(&internal); err != nil {
+		if err = tx.QueryRow(ctx, "SELECT loom.origin($1)<>'external'", t.From).Scan(&internal); err != nil {
 			return Operation{}, err
 		}
 		if !internal {

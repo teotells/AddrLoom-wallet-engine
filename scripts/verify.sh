@@ -24,6 +24,7 @@ export GOWORK=off
 go mod download
 go mod verify
 go vet ./...
+go build -trimpath -o "$d/loomd" ./cmd/loomd
 go build -trimpath -o "$d/loomkeys" ./cmd/loomkeys
 go build -trimpath -o "$d/loomsign" ./cmd/loomsign
 go build -trimpath -o "$d/loom" ./cmd/loom
@@ -54,14 +55,40 @@ psql -X -q -v ON_ERROR_STOP=1 -f grants.sql
 PGUSER=loom_app "$d/loom" current demo alpha | grep -q '"RequestID":"third"'
 if PGUSER=loom_app "$d/loom" pause demo 2>/dev/null; then exit 1; fi
 PGUSER=loom_app go test -count=1 -tags grants -run '^TestGrants$' .
+createdb legacycheck
+(
+  export PGDATABASE=legacycheck
+  psql -X -q -1 -v ON_ERROR_STOP=1 -f schema.sql -f grants.sql -f engine/schema.sql -f scripts/legacy.sql
+  "$d/loom" import demo "$d/batch/public.list" "$(awk '{print $2}' "$d/pin")"
+  "$d/loom" resume demo
+  psql -X -q -1 -v ON_ERROR_STOP=1 -f engine/upgrade.sql
+  createdb -T legacycheck unmigrated
+  psql -X -q -1 -v ON_ERROR_STOP=1 -f engine/coverage.sql -f engine/grants.sql
+  psql -XAt -v ON_ERROR_STOP=1 <<'SQL' | grep -qx t
+SELECT ops=(SELECT jsonb_agg(to_jsonb(o)-'origin'-'last_send' ORDER BY id) FROM loom.operations o)
+ AND moves=(SELECT jsonb_agg(m ORDER BY operation,leg) FROM loom.moves m)
+ AND balances=(SELECT jsonb_agg(b ORDER BY account) FROM loom.balances b)
+ AND events=(SELECT jsonb_agg(e ORDER BY seq) FROM loom.events e)
+ AND expired=(SELECT jsonb_agg(x ORDER BY txid) FROM loom.expired x)
+ AND 2=(SELECT count(*) FROM loom.attempts a JOIN loom.operations o ON a.operation=o.id AND a.txid=o.txid
+ AND o.plan=a.plan AND o.signature=a.signature AND o.state=a.outcome)
+ FROM public.before_upgrade;
+SQL
+  PGUSER=loom_app go test -count=1 -race -v -run '^TestLegacyDaemon$' ./engine
+)
 createdb walletcheck
 (
   export PGDATABASE=walletcheck
-  for migration in schema.sql grants.sql engine/schema.sql engine/upgrade.sql engine/grants.sql; do
+  for migration in schema.sql grants.sql engine/schema.sql engine/upgrade.sql engine/coverage.sql engine/grants.sql; do
     psql -X -q -1 -v ON_ERROR_STOP=1 -f "$migration"
   done
   "$d/loom" import demo "$d/batch/public.list" "$(awk '{print $2}' "$d/pin")"
   "$d/loom" resume demo
+  createdb -T walletcheck hotcheck
+  PGDATABASE=hotcheck PGUSER=loom_app go test -count=1 -race -v -run "^TestHotCycle$" ./engine
+  createdb -T walletcheck snapshotcheck
+  PGDATABASE=snapshotcheck psql -X -q -v ON_ERROR_STOP=1 -c "INSERT INTO loom.treasury_changes VALUES ('live/genesis/token/TMVQGm1qAQYVdetCeGRRkTWYYrLXuHK2HC/TDvSsdrNM5eeXNL3czpa6AxLDHZA9nwe9K/hash/1','new','case')"
+  PGDATABASE=snapshotcheck PGUSER=loom_app go test -count=1 -race -run "^TestCoverage$" -v ./engine
   createdb -T walletcheck renewcheck
   PGDATABASE=renewcheck PGUSER=loom_app go test -count=2 -race -cover -run "^TestRenewal$" -v ./engine
   PGUSER=loom_app go test -count=1 -race -cover -shuffle=on -v ./engine
