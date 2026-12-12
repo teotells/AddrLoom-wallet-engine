@@ -13,8 +13,8 @@ jobs:
           go-version-file: go.mod
       - run: |
           sudo apt-get update
-          sudo apt-get install -y age postgresql-17
-          bash scripts/verify.sh
+          sudo apt-get install -y age postgresql-16
+          PGBIN=/usr/lib/postgresql/16/bin bash scripts/verify.sh
       - run: |
           npm install --prefix "$RUNNER_TEMP/vectors" --ignore-scripts tronweb@6.5.2
           NODE_PATH="$RUNNER_TEMP/vectors/node_modules" node scripts/vectors.cjs | diff -u engine/testdata/tronweb.json -
