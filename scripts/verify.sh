@@ -42,7 +42,7 @@ export PGHOST="$d" PGUSER=loomtest PGDATABASE=postgres PGSSLMODE=disable
 initdb -D "$d/db" -U "$PGUSER" --auth-local=trust --auth-host=reject --no-locale -E UTF8 >/dev/null
 pg_ctl -D "$d/db" -l "$d/log" -o "-k $d -c listen_addresses=''" -w start >/dev/null
 export ADDRLOOM_TEST_DIR="$d"
-go test -skip '^Test(FinalityAndRetry|Renewal)$' -count=1 -race -cover -v ./...
+LOOM_TIMING=0 go test -skip '^Test(FinalityAndRetry|Renewal)$' -count=1 -race -cover -v ./...
 "$d/loom" import demo "$d/batch/public.list" "$(awk '{print $2}' "$d/pin")"
 "$d/loom" stats demo | grep -q '"Free":4,"Current":1,"Former":2,"Held":1'
 "$d/loom" current demo alpha | grep -q '"RequestID":"third"'
@@ -84,6 +84,20 @@ createdb walletcheck
   done
   "$d/loom" import demo "$d/batch/public.list" "$(awk '{print $2}' "$d/pin")"
   "$d/loom" resume demo
+  if [[ "${LOOM_TIMING:-}" == 1 ]]; then
+    createdb -T walletcheck capacitycheck
+    (
+      export PGDATABASE=capacitycheck
+      "$d/loomkeys" generate demo 2048 "$recipient" "$d/load" 2>"$d/loadpin"
+      "$d/loom" import demo "$d/load/public.list" "$(awk '{print $2}' "$d/loadpin")"
+      psql -X -q -1 -v ON_ERROR_STOP=1 <<'SQL'
+UPDATE addrloom.slots SET state='current',owner_id='owner'||position,request_id='first'||position,actor='bench',reason='bench',targeted=false,height=1,hash=repeat('a',64),issued_at=now() WHERE position<=1024;
+UPDATE addrloom.slots SET state='former' WHERE state='current';
+UPDATE addrloom.slots a SET state='current',owner_id=b.owner_id,request_id='second'||a.position,previous=b.address,actor='bench',reason='bench',targeted=false,height=2,hash=repeat('b',64),issued_at=now() FROM addrloom.slots b WHERE a.position=b.position+1024 AND b.state='former';
+SQL
+      PGUSER=loom_app go test -count=1 -v -run '^TestFullPassTiming$' ./engine
+    )
+  fi
   createdb -T walletcheck hotcheck
   PGDATABASE=hotcheck PGUSER=loom_app go test -count=1 -race -v -run "^TestHotCycle$" ./engine
   createdb -T walletcheck snapshotcheck
@@ -91,7 +105,7 @@ createdb walletcheck
   PGDATABASE=snapshotcheck PGUSER=loom_app go test -count=1 -race -run "^TestCoverage$" -v ./engine
   createdb -T walletcheck renewcheck
   PGDATABASE=renewcheck PGUSER=loom_app go test -count=2 -race -cover -run "^TestRenewal$" -v ./engine
-  PGUSER=loom_app go test -count=1 -race -cover -shuffle=on -v ./engine
+  LOOM_TIMING=0 PGUSER=loom_app go test -count=1 -race -cover -shuffle=on -v ./engine
 )
 createdb restored
 pg_dump --no-owner | psql -X -q -v ON_ERROR_STOP=1 -d restored >/dev/null
@@ -116,3 +130,7 @@ pg_dump -d walletcheck --no-owner | psql -X -q -v ON_ERROR_STOP=1 -d walletresto
 psql -X -At -d walletrestore -c "SELECT units FROM loom.balances WHERE account='available/owner'" | grep -qx 395
 psql -X -At -d walletrestore -c "SELECT sum(units) FROM loom.balances" | grep -qx 0
 echo 'Restored ledger matches the settled balance'
+PGDATABASE=walletcheck bash scripts/restore-fingerprint.sh > "$d/original"
+PGDATABASE=walletrestore bash scripts/restore-fingerprint.sh > "$d/restored"
+diff -u "$d/original" "$d/restored"
+echo 'Verified restored operations, signatures, assignments and ledger fingerprints'

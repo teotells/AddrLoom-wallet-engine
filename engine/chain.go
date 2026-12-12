@@ -36,6 +36,14 @@ func (s *Service) post(ctx context.Context, node addrloom.Node, path string, in,
 					provider = []string{"primary", "secondary"}[i]
 				}
 			}
+			if s.DB != nil && ctx.Err() != context.Canceled {
+				save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
+				defer cancel()
+				// Coalesce bursts of provider failures. Keep RPC details out of customer responses.
+				_, _ = s.DB.Exec(save, `INSERT INTO loom.health(stage,failure,error_code) VALUES('rpc',now(),$1)
+ ON CONFLICT(stage) DO UPDATE SET failure=excluded.failure,error_code=excluded.error_code
+ WHERE loom.health.failure<now()-interval '1 second'`, reason)
+			}
 			slog.ErrorContext(ctx, "RPC failed", "provider", provider, "stage", path, "operation_id", ctx.Value(operationKey), "block_height", ctx.Value(heightKey), "error_code", reason)
 		}
 	}()

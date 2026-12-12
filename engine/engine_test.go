@@ -309,11 +309,27 @@ func TestFinalityAndRetry(t *testing.T) {
 	close(m.unblock)
 	must(t, err)
 	expect(t, <-done != nil)
+	// An idle pass can clear the heartbeat failure but not this unresolved payout.
+	must(t, s.Work(ctx))
+	s.Record(ctx, "work", nil, nil)
+	statusReq := httptest.NewRequest("GET", "/v1/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer "+c.OpsKey)
+	status := httptest.NewRecorder()
+	s.Handler().ServeHTTP(status, statusReq)
+	expect(t, status.Code == 200)
+	check := exec.CommandContext(ctx, "python3", "../scripts/alerts.py")
+	check.Stdin = status.Body
+	labels, err := check.CombinedOutput()
+	expect(t, err != nil && bytes.Contains(labels, []byte("payments:unknown_broadcasts")) && bytes.Contains(labels, []byte("payments:work_errors")) && bytes.Contains(labels, []byte("platform:rpc")))
 	_, e = s.decide(ctx, independent.ID, "reject", "test", true)
 	must(t, e)
 	// Restart with the same database after an ambiguous send.
 	restarted := Service{DB: db, Config: c}
 	must(t, restarted.Start(ctx))
+	expect(t, errors.Is(restarted.broadcast(ctx, w.ID), conflict) && len(m.sent) == 1)
+	resume, e := restarted.Reconcile(ctx)
+	must(t, e)
+	restarted.Record(ctx, "reconcile", resume, nil)
 	expect(t, restarted.broadcast(ctx, w.ID) != nil)
 	expect(t, len(m.sent) == 2 && m.sent[0] == m.sent[1] && balance("reserved/owner") == "603")
 	m.height++

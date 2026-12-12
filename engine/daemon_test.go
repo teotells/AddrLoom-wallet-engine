@@ -94,7 +94,7 @@ func TestLegacyDaemon(t *testing.T) {
 	must(t, db.QueryRow(ctx, "SELECT count(*) FROM loom.retries").Scan(&n))
 	expect(t, n == 1)
 	client := http.Client{Timeout: 5 * time.Second}
-	for range 2 {
+	for range 6 {
 		cmd := newCmd()
 		cmd.Stderr = os.Stderr
 		must(t, cmd.Start())
@@ -114,6 +114,8 @@ func TestLegacyDaemon(t *testing.T) {
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
+		speculative, e := net.DialTimeout("tcp", addr, time.Second)
+		must(t, e)
 		requestDone := make(chan struct{})
 		go func() {
 			defer close(requestDone)
@@ -138,13 +140,16 @@ func TestLegacyDaemon(t *testing.T) {
 		case e := <-done:
 			must(t, e)
 		case <-time.After(3 * time.Second):
+			cmd.Process.Kill()
+			<-done
 			t.Fatal("shutdown blocked by RPC")
 		}
+		speculative.Close()
 		<-requestDone
 		var intact bool
 		must(t, db.QueryRow(ctx, `SELECT count(*)=6 AND count(*) FILTER(WHERE reference='pending' AND state='signing' AND txid=repeat('d',64) AND plan->>'ID'='pending')=1
  AND count(*) FILTER(WHERE reference='signed' AND state='submitted' AND txid=repeat('e',64) AND signature=repeat('e',130) AND plan->>'ID'='signed')=1 FROM loom.operations`).Scan(&intact))
 		expect(t, intact)
 	}
-	fmt.Println("Legacy pending plans preserved across two SIGTERM cycles")
+	fmt.Println("Legacy pending plans preserved across six SIGTERM cycles")
 }

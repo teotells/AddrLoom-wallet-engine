@@ -39,7 +39,7 @@ func DemoConfig() Config {
 
 func (s *Service) validate() error {
 	c := s.Config
-	if c.SnapshotPath != "" && c.SnapshotPath != "/addrloom/v1/snapshot" {
+	if c.SnapshotPath != "" && (c.MonotonicFinalized || c.SnapshotPath != "/addrloom/v1/snapshot") {
 		return invalid
 	}
 	if !hashOK(c.AppKey) || !hashOK(c.OpsKey) || c.AppKey == c.OpsKey || !tron.ID.MatchString(c.Network.Pool) || !hashOK(c.Network.Genesis) || !hashOK(c.Anchor.Hash) || c.Anchor.Height < 1 || c.Anchor.Time.IsZero() || c.Anchor.Time.After(time.Now().Add(15*time.Second)) {
@@ -150,6 +150,13 @@ func (s *Service) Start(ctx context.Context) error {
 		}
 		if !matches {
 			return conflict
+		}
+		// A process restart can change provider topology. Require a new
+		// snapshot before the worker can act on previously submitted plans.
+		if s.Mode != "demo" {
+			if _, err := tx.Exec(ctx, "UPDATE loom.fence SET ticket=ticket+1"); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, "INSERT INTO loom.blocks VALUES($1,$2,$3) ON CONFLICT(height) DO NOTHING", s.Anchor.Height, s.Anchor.Hash, s.Anchor.Time)
 		return err

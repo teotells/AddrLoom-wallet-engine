@@ -27,3 +27,4 @@ secrets/
 !engine/coverage.sql
 !scripts/require-verify.json
 !scripts/legacy.sql
+!scripts/alerts.py

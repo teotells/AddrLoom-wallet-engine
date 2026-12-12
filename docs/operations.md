@@ -17,7 +17,7 @@ Use one database per environment, network, token and tenant. Create a restricted
 
 ```sh
 psql -X -c '\conninfo'
-psql -X -1 -v ON_ERROR_STOP=1 -f schema.sql -f grants.sql -f engine/schema.sql -f engine/upgrade.sql -f engine/grants.sql
+psql -X -1 -v ON_ERROR_STOP=1 -f schema.sql -f grants.sql -f engine/schema.sql -f engine/upgrade.sql -f engine/coverage.sql -f engine/grants.sql
 ```
 
 [Prepare and import inventory](guide.md#2-prepare-a-batch-offline) with the operator role. Leave the pool paused during setup. Use dedicated hot and cold accounts outside the inventory. Verify independent backups, control of the keys and the ability to activate accounts. The service assumes single-key custody. It does not activate accounts, manage multisig or buy TRX.
@@ -29,6 +29,7 @@ Read `LOOM_CONFIG` from a protected file path. Set file permissions to `0600` an
 ```json
 {
   "Mode": "observe",
+  "MonotonicFinalized": false,
   "AppKey": "<application credential>",
   "OpsKey": "<operator credential>",
   "Network": {
@@ -83,7 +84,7 @@ The worker checks source permissions, token balance, Energy and Bandwidth on bot
 ```sh
 set -euo pipefail
 umask 077
-age -d -i recovery.identity keys.age | loomsign plan.json "$APPROVED_TXID" > signature.json
+age -d -i recovery.identity keys.age | loomsign plan.json "$APPROVED_TXID" "$APPROVED_GENESIS" > signature.json
 ```
 
 4. Transfer only the signature response through a protected channel. POST it to `/v1/operations/{id}/signature`. A valid signature enables a real broadcast in `live`. Poll until the finalized receipt matches. The signer supports the default owner permission and standard TRC-20 `transfer(address,uint256)`. Tokens with transfer taxes or multiple transfer logs need a different receipt policy.
@@ -102,10 +103,10 @@ See also [TRON integration](https://developers.tron.network/docs/exchangewallet-
 
 ### Upgrade and rollback
 
-From 3f662bb, disable ingress and signing, pause the pool, stop every daemon, and verify a restorable backup of both schemas. With the migration owner on the intended database run once:
+From 1f39419, omit `-f engine/upgrade.sql` in the command below. From either 3f662bb or 1f39419, disable ingress and signing, pause the pool, stop every daemon, and verify a restorable backup of both schemas. With the migration owner on the intended database run once:
 
 ```sh
-psql -X -1 -v ON_ERROR_STOP=1 -f engine/upgrade.sql -f engine/grants.sql
+psql -X -1 -v ON_ERROR_STOP=1 -f engine/upgrade.sql -f engine/coverage.sql -f engine/grants.sql
 ```
 
 The migration archives existing final plans. Earlier renewals retain only the data already in `loom.expired`. Replace all binaries together. For an old disposable sandbox, use a fresh Compose project. Test the new binary against a restored copy before cutover. Roll back using the saved database and previous binary only before accepting further writes. After that point use the incident restore process in SECURITY.md and reconcile every later transaction.
@@ -114,9 +115,13 @@ The migration archives existing final plans. Earlier renewals retain only the da
 
 One daemon runs scan, work and reconciliation independently. Use /health for liveness and /ready for traffic. Read /v1/status even during a pause. The scanner can be behind even when polling succeeds. Check last_block against UTC. Alert if scan or work has no success for 90 seconds, or the cursor is two minutes old. Keep one unresolved payment per source. Set a queue age budget and measure throughput on the intended network before raising volume.
 
-The reconciliation loop gets four minutes per pass and waits a minute between passes. It compares both providers for treasury and assigned or funded inventory addresses, including former ones. Quarantined assets are excluded. Report amounts use decimal strings. Surplus equals sampled assets less available balances, reserves and uncredited receipts including unresolved oversized transfers. Fees and gross in-flight volume are shown separately. Do not add in-flight withdrawals to reserves twice. Missing treasury control or a negative surplus blocks credit, new plans and broadcast. These actions also require a successful report less than six minutes old. A later healthy report clears the coverage block. Investigate every failed check immediately.
+The example starts with financial actions disabled. Select a verified snapshot provider mode as described in [deployment controls](controls.md). The optional batch interface is a provider adapter contract. Stock TRON nodes do not implement it.
 
-Providers serve moving finalized state. Sequential balance reads can straddle a transfer, miss a deficit or briefly double-count assets. Reconcile independently at one finalized height with writers stopped for any incident, unexplained delta or provider disagreement. The pass is linear in address count. Measure its duration before expanding inventory. A successful permissions check cannot detect a copied key. Rotate quarantined customer addresses, preserve former ownership and investigate the remaining funds offline.
+Reconciliation has a four-minute deadline, retries an error after five seconds, and runs again after a minute or sooner when receipts invalidate coverage. The monitor polls the coverage state every two seconds between passes. A pass records a finalized height and hash, the scanned inventory, and a consistent journal snapshot. Ledger changes during collection invalidate publication. New receipts, settlements, custody loss, unexpected outflows, returns and rotation invalidate prior authorization. A reserve or release redistributes liabilities. Credit replaces an external gross receipt with net credit and fee.
+
+A new pass immediately revokes the previous permit. `unknown` includes running, incomplete, unverified, superseded and failed passes. `stale` means the pass started at least six minutes ago. `deficit` means negative surplus or lost treasury control. Only `healthy` permits live credit, preparation and broadcast. Always read `coverage` for current permission. The report under workers.reconcile is the last completed calculation and can predate an error. Readiness also checks worker heartbeats, scan lag and pause. The demo bypasses chain coverage.
+
+The report excludes quarantined and retired treasury balances from usable assets. Surplus subtracts available balances, reserves and unsettled external receipts including oversized, held and rejected payments. Internal receipts retain their origin and history. Fees and gross in-flight volume are reported separately. Check historical classifications and all externally owned keys during migration. A permission check cannot detect a copied key.
 
 ### Incident checklist
 

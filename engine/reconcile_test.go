@@ -188,6 +188,10 @@ func TestCoverage(t *testing.T) {
 	gate("unknown")
 	expect(t, refresh().Deficit)
 	gate("deficit")
+	s.MonotonicFinalized = false
+	_, e = s.Reconcile(ctx)
+	expect(t, e != nil)
+	gate("unknown")
 	s.SnapshotPath = "/addrloom/v1/snapshot"
 	m.wrongHash = true
 	_, e = s.Reconcile(ctx)
@@ -228,4 +232,39 @@ func TestSnapshotTiming(t *testing.T) {
 		slices.Sort(times)
 		t.Logf("inventory=%d samples=20 calls/pass=%d p95_ms=%d p99_ms=%d", n, m.calls.Load()/20, times[18], times[19])
 	}
+}
+
+func TestFullPassTiming(t *testing.T) {
+	if os.Getenv("PGDATABASE") != "capacitycheck" || os.Getenv("PGUSER") != "loom_app" || !strings.HasPrefix(os.Getenv("PGHOST"), "/tmp/addrloom.") {
+		t.Skip("LOOM_TIMING=1 bash scripts/verify.sh")
+	}
+	ctx := t.Context()
+	db, e := pgxpool.New(ctx, "")
+	must(t, e)
+	defer db.Close()
+	c := DemoConfig()
+	c.Mode = "live"
+	c.Energy, c.FeeLimit, c.Bandwidth = 1, 1, 1
+	m := &snapshotRPC{rpc: &rpc{t: t, height: 1, stamp: c.Anchor.Time.UnixMilli(), hash: c.Anchor.Hash, genesis: c.Network.Genesis}, lag: 100 * time.Millisecond}
+	c.Network.Nodes = [2]addrloom.Node{{URL: "https://a.invalid"}, {URL: "https://b.invalid"}}
+	c.Network.Client = &http.Client{Transport: m}
+	c.SnapshotPath = "/addrloom/v1/snapshot"
+	s := Service{DB: db, Config: c}
+	must(t, s.Start(ctx))
+	var times []int64
+	for range 20 {
+		start := time.Now()
+		pass, cancel := context.WithTimeout(ctx, 240*time.Second)
+		report, e := s.Reconcile(pass)
+		cancel()
+		must(t, e)
+		expect(t, report.(Report).Addresses == 2050)
+		s.Record(ctx, "reconcile", report, nil)
+		var state string
+		must(t, db.QueryRow(ctx, "SELECT state FROM loom.coverage").Scan(&state))
+		expect(t, state == "healthy")
+		times = append(times, time.Since(start).Milliseconds())
+	}
+	slices.Sort(times)
+	t.Logf("full pass current=1024 former=1024 samples=20 calls/pass=%d p95_ms=%d p99_ms=%d", m.calls.Load()/20, times[18], times[19])
 }

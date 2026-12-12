@@ -817,6 +817,30 @@
           "workers": {
             "type": "object",
             "nullable": true
+          },
+          "coverage": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "unknown",
+              "deficit",
+              "stale"
+            ]
+          },
+          "reconcile_started": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "unknown_broadcasts": {
+            "type": "integer"
+          },
+          "work_errors": {
+            "type": "integer"
+          },
+          "oldest_withdrawal_seconds": {
+            "type": "integer",
+            "nullable": true
           }
         },
         "required": [
@@ -832,7 +856,12 @@
           "unmatched_outflows",
           "oldest_pending_seconds",
           "unswept",
-          "workers"
+          "workers",
+          "coverage",
+          "reconcile_started",
+          "unknown_broadcasts",
+          "work_errors",
+          "oldest_withdrawal_seconds"
         ],
         "additionalProperties": false
       },

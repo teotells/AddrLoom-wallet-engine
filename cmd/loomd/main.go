@@ -182,6 +182,20 @@ func run() error {
 		addr = "127.0.0.1:8080"
 	}
 	srv := http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	// Shutdown waits for a new connection to send its first header, even
+	// when it is a speculative connection that will never carry a request.
+	// Close only pre-request sockets. Active handlers drain with their context.
+	var waiting sync.Map
+	srv.ConnState = func(conn net.Conn, state http.ConnState) {
+		if state != http.StateNew {
+			waiting.Delete(conn)
+			return
+		}
+		waiting.Store(conn, true)
+		if ctx.Err() != nil {
+			conn.Close()
+		}
+	}
 	done := make(chan struct{})
 	go func() { worker(ctx, s.Mode, s); close(done) }()
 	defer func() { stop(); <-done }()
@@ -189,6 +203,7 @@ func run() error {
 	go func() {
 		defer close(drained)
 		<-ctx.Done()
+		waiting.Range(func(key, value any) bool { key.(net.Conn).Close(); return true })
 		shutdown, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		srv.Shutdown(shutdown)
