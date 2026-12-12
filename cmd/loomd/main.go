@@ -12,11 +12,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/teotells/AddrLoom-wallet-engine"
+
 	"github.com/teotells/AddrLoom-wallet-engine/engine"
 )
 
@@ -57,37 +58,49 @@ func initDemo() error {
 	return save(demoFile, data, 0600)
 }
 
-func worker(ctx context.Context, s *engine.Service) {
-	next := time.Time{}
-	for ctx.Err() == nil {
-		delay := time.Second
-		if s.Mode != "demo" {
-			scan, cancel := context.WithTimeout(ctx, 35*time.Second)
-			progress, e := s.Scan(scan)
-			cancel()
-			if e != nil {
-				if !errors.Is(e, addrloom.ErrPaused) {
-					log.Print("block verification failed, cursor retained")
+type jobs interface {
+	Scan(context.Context) (bool, error)
+	Work(context.Context) error
+	Reconcile(context.Context) (any, error)
+	Record(context.Context, string, any, error)
+}
+
+func worker(ctx context.Context, mode string, s jobs) {
+	var wg sync.WaitGroup
+	loop := func(stage string, budget, interval time.Duration, run func(context.Context) (any, error)) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				task, cancel := context.WithTimeout(ctx, budget)
+				result, err := run(task)
+				cancel()
+				if ctx.Err() != nil {
+					return
 				}
-				delay = 5 * time.Second
-			} else if progress {
-				delay = 50 * time.Millisecond
+				s.Record(ctx, stage, result, err)
+				delay := interval
+				if stage == "scan" {
+					if err != nil {
+						delay = 5 * time.Second
+					} else if result == true {
+						delay = 50 * time.Millisecond
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
 			}
-		}
-		if delay < 5*time.Second && time.Now().After(next) {
-			run, cancel := context.WithTimeout(ctx, 40*time.Second)
-			if e := s.Work(run); e != nil && !errors.Is(e, addrloom.ErrPaused) {
-				log.Print("pending operation requires reconciliation")
-			}
-			cancel()
-			next = time.Now().Add(time.Second)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(delay):
-		}
+		})
 	}
+	if mode != "demo" {
+		loop("scan", 35*time.Second, time.Second, func(c context.Context) (any, error) { return s.Scan(c) })
+		loop("reconcile", 4*time.Minute, time.Minute, s.Reconcile)
+	}
+	if mode != "observe" {
+		loop("work", 40*time.Second, time.Second, func(c context.Context) (any, error) { return nil, s.Work(c) })
+	}
+	wg.Wait()
 }
 
 func run() error {
@@ -154,7 +167,7 @@ func run() error {
 	}
 	srv := http.Server{Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	done := make(chan struct{})
-	go func() { worker(ctx, s); close(done) }()
+	go func() { worker(ctx, s.Mode, s); close(done) }()
 	defer func() { stop(); <-done }()
 	drained := make(chan struct{})
 	go func() {
@@ -173,7 +186,8 @@ func run() error {
 }
 
 func main() {
-	if run() != nil {
-		log.Fatal("startup failed, check configuration, database, schema and pool identity")
+	if e := run(); e != nil {
+		engine.LogFailure(context.Background(), "startup", "", e)
+		os.Exit(1)
 	}
 }

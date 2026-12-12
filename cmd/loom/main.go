@@ -23,6 +23,8 @@ loom rotate POOL OWNER REQUEST ACTOR REASON EXPECTED [TARGET]
 loom hold POOL ADDRESS
 loom pause POOL
 loom resume POOL
+loom change-treasury POOL OLD_HOT OLD_COLD NEW_HOT NEW_COLD EVIDENCE
+loom record-return POOL DEPOSIT_REFERENCE RETURN_TXID EVIDENCE
 loom quarantine-free POOL`)
 
 func read(path string, max int64) ([]byte, error) {
@@ -50,6 +52,10 @@ func operate(ctx context.Context, db *pgxpool.Pool, args []string) (any, error) 
 			return nil, err
 		}
 		return nil, addrloom.Register(ctx, db, pool, data, args[3])
+	case op == "change-treasury" && len(args) == 7:
+		return nil, changeTreasury(ctx, db, pool, args[2], args[3], args[4], args[5], args[6])
+	case op == "record-return" && len(args) == 5:
+		return nil, recordReturn(ctx, db, pool, args[2], args[3], args[4])
 	case op == "stats" && len(args) == 2:
 		var s struct {
 			Paused                      bool

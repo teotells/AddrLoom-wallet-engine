@@ -134,6 +134,10 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 	identity := strings.Join([]string{s.Mode, s.Network.Genesis, s.Network.Token, s.Hot, s.Cold, s.Anchor.Hash, fmt.Sprint(s.Anchor.Height)}, "/")
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		// Fail startup on an unmigrated schema before serving any request.
+		if _, e := tx.Exec(ctx, "SELECT last_send FROM loom.operations,loom.returns LIMIT 0"); e != nil {
+			return e
+		}
 		var matches bool
 		if _, err := tx.Exec(ctx, `INSERT INTO loom.chain(pool,identity,height,hash) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, s.Network.Pool, identity, s.Anchor.Height, s.Anchor.Hash); err != nil {
 			return err

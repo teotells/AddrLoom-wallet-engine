@@ -20,3 +20,7 @@ secrets/
 !docs/openapi.yaml
 !scripts/demo.py
 !docs/openapi.json
+!engine/upgrade.sql
+!engine/testdata/tronweb.json
+!scripts/vectors.cjs
+!.github/workflows/verify.yml

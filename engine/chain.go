@@ -5,13 +5,13 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
 	"reflect"
-	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,7 +26,19 @@ func secure(endpoint string) bool {
 	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
-func (s *Service) post(ctx context.Context, node addrloom.Node, path string, in, out any) error {
+func (s *Service) post(ctx context.Context, node addrloom.Node, path string, in, out any) (err error) {
+	reason := "invalid_request"
+	defer func() {
+		if err != nil {
+			provider := "adapter"
+			for i, n := range s.Network.Nodes {
+				if n.URL == node.URL {
+					provider = []string{"primary", "secondary"}[i]
+				}
+			}
+			slog.ErrorContext(ctx, "RPC failed", "provider", provider, "stage", path, "operation_id", ctx.Value(operationKey), "block_height", ctx.Value(heightKey), "error_code", reason)
+		}
+	}()
 	if !secure(node.URL) {
 		return unsafe
 	}
@@ -46,23 +58,28 @@ func (s *Service) post(ctx context.Context, node addrloom.Node, path string, in,
 	if s.Network.Client != nil {
 		c.Transport = s.Network.Client.Transport
 	}
+	reason = "transport"
 	resp, e := c.Do(r)
 	if e != nil {
 		return unsafe
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
+		reason = "http_" + strconv.Itoa(resp.StatusCode)
 		return unsafe
 	}
+	reason = "invalid_body"
 	const limit = 32 << 20
 	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if e != nil || len(b) > limit || len(b) == 0 || bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
 		return unsafe
 	}
+	reason = "rpc_error"
 	var failure struct{ Error, Code json.RawMessage }
 	if json.Unmarshal(b, &failure) == nil && (failure.Error != nil || failure.Code != nil) {
 		return unsafe
 	}
+	reason = "invalid_json"
 	if json.Unmarshal(b, out) != nil {
 		return unsafe
 	}
@@ -157,8 +174,15 @@ func account(word string) string {
 	return tron.Encode(b)
 }
 
-func transfers(r receipt, token string) ([]Transfer, error) {
-	var items []Transfer
+type chainTransfer struct {
+	TxID     string
+	Index    int
+	From, To string
+	Amount   *big.Int
+}
+
+func transfers(r receipt, token string) ([]chainTransfer, error) {
+	var items []chainTransfer
 	if r.Result == "FAILED" && (len(r.Log) > 0 || r.Receipt.Result == "SUCCESS") {
 		return nil, unsafe
 	}
@@ -175,11 +199,11 @@ func transfers(r receipt, token string) ([]Transfer, error) {
 		raw, e := hex.DecodeString(l.Data)
 		n := new(big.Int).SetBytes(raw)
 		a, b := account(l.Topics[1]), account(l.Topics[2])
-		if e != nil || !n.IsInt64() || a == "" || b == "" {
+		if e != nil || a == "" || b == "" {
 			return nil, unsafe
 		}
 		if n.Sign() > 0 {
-			items = append(items, Transfer{r.ID, i, a, b, n.Int64()})
+			items = append(items, chainTransfer{r.ID, i, a, b, n})
 		}
 	}
 	return items, nil
@@ -200,8 +224,8 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, b batch) error {
 	raw, _ := tron.Payload(s.Network.Token)
 	token := hex.EncodeToString(raw)
 	var ids, targets []string
-	var all []Transfer
-	byID := map[string][]Transfer{}
+	var all []chainTransfer
+	byID := map[string][]chainTransfer{}
 	failed := map[string]bool{}
 	for _, r := range b.Transactions {
 		ts, err := transfers(r, token)
@@ -213,7 +237,7 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, b batch) error {
 		failed[r.ID] = r.Result == "FAILED"
 		for _, t := range ts {
 			all = append(all, t)
-			targets = append(targets, t.To)
+			targets = append(targets, t.To, t.From)
 		}
 	}
 	if len(ids) > 0 {
@@ -234,8 +258,9 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, b batch) error {
 		}
 		for _, o := range ops {
 			ts := byID[o.TxID]
-			ok := len(ts) == 1 && ts[0].From == o.Source && ts[0].To == o.Destination && ts[0].Amount == o.Amount
+			ok := len(ts) == 1 && ts[0].From == o.Source && ts[0].To == o.Destination && ts[0].Amount.Cmp(big.NewInt(o.Amount)) == 0
 			if !ok && !failed[o.TxID] {
+				LogFailure(ctx, "receipt_mismatch", o.ID, unsafe)
 				return unsafe
 			}
 			if e = finish(ctx, tx, o, ok); e != nil {
@@ -248,13 +273,35 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, b batch) error {
 		if e != nil {
 			return e
 		}
-		known, e := pgx.CollectRows(rows, pgx.RowTo[string])
+		addresses, e := pgx.CollectRows(rows, pgx.RowTo[string])
 		if e != nil {
 			return e
 		}
+		known := map[string]bool{}
+		for _, address := range addresses {
+			known[address] = true
+		}
 		for _, t := range all {
-			if slices.Contains(known, t.To) {
-				if _, e = s.receive(ctx, tx, b.Tip, t); e != nil {
+			if known[t.From] {
+				_, e = tx.Exec(ctx, `INSERT INTO loom.outflows
+ SELECT $1::text,$2::integer,$3::bigint,$4::text,$5::text,$6::text::numeric
+ WHERE NOT EXISTS(SELECT FROM loom.operations WHERE kind<>'deposit' AND txid=$1)`, t.TxID, t.Index, b.Tip.Height, t.From, t.To, t.Amount.String())
+				if e != nil {
+					return e
+				}
+			}
+			if known[t.To] {
+				if !t.Amount.IsInt64() {
+					if _, e = tx.Exec(ctx, "INSERT INTO loom.oversize VALUES($1,$2,$3,$4,$5,$6::text::numeric)", t.TxID, t.Index, b.Tip.Height, t.From, t.To, t.Amount.String()); e != nil {
+						return e
+					}
+					continue
+				}
+				deposit, err := s.receive(ctx, tx, b.Tip, Transfer{t.TxID, t.Index, t.From, t.To, t.Amount.Int64()})
+				if err != nil {
+					return err
+				}
+				if _, e = tx.Exec(ctx, "INSERT INTO loom.deposit_blocks VALUES($1,$2)", deposit.ID, b.Tip.Height); e != nil {
 					return e
 				}
 			}
@@ -270,22 +317,27 @@ func (s *Service) Scan(ctx context.Context) (bool, error) {
 	if err := s.DB.QueryRow(ctx, "SELECT height FROM loom.chain").Scan(&height); err != nil {
 		return false, err
 	}
+	ctx = context.WithValue(ctx, heightKey, height+1)
 	a, e := s.block(ctx, s.Network.Nodes[0], height+1)
 	if e != nil || a.Tip.Height == 0 {
 		return false, e
 	}
 	b, e := s.block(ctx, s.Network.Nodes[1], height+1)
 	if e != nil || !reflect.DeepEqual(a, b) {
+		LogFailure(ctx, "provider_disagreement", "", unsafe)
 		return false, unsafe
 	}
 	e = s.write(ctx, func(tx pgx.Tx) error { return s.apply(ctx, tx, a) })
+	if e != nil {
+		LogFailure(ctx, "apply", "", e)
+	}
 	return e == nil, e
 }
 
 func (s *Service) available(ctx context.Context, o Operation, request bool) bool {
 	address, n := o.Source, o.Amount
 	low := false
-	raw, _ := tron.Payload(address)
+
 	for _, node := range s.Network.Nodes {
 		var res struct{ EnergyLimit, EnergyUsed, NetLimit, NetUsed, FreeNetLimit, FreeNetUsed int64 }
 		q := map[string]any{"address": address, "visible": true}
@@ -295,38 +347,14 @@ func (s *Service) available(ctx context.Context, o Operation, request bool) bool
 		if res.EnergyLimit-res.EnergyUsed < s.Energy || max(res.NetLimit-res.NetUsed, res.FreeNetLimit-res.FreeNetUsed) < s.Bandwidth {
 			low = true
 		}
-		type permission struct {
-			Threshold int
-			Keys      []struct {
-				Address string
-				Weight  int
-			}
-		}
-		var account struct {
-			Address string
-			Owner   *permission  `json:"owner_permission"`
-			Active  []permission `json:"active_permission"`
-		}
-		if s.post(ctx, node, "/walletsolidity/getaccount", q, &account) != nil || account.Address != address {
+		active, err := s.permissions(ctx, node, address)
+		if err != nil || !active {
 			return false
 		}
-		if account.Owner != nil {
-			account.Active = append(account.Active, *account.Owner)
-		}
-		for _, p := range account.Active {
-			if p.Threshold != 1 || len(p.Keys) != 1 || p.Keys[0].Weight != 1 || p.Keys[0].Address != address {
-				return false
-			}
-		}
-		var balance struct {
-			Result struct{ Result bool }
-			Values []string `json:"constant_result"`
-		}
-		in := map[string]any{"visible": true, "owner_address": s.Network.Caller, "contract_address": s.Network.Token, "function_selector": "balanceOf(address)", "parameter": fmt.Sprintf("%064x", raw)}
-		if s.post(ctx, node, "/walletsolidity/triggerconstantcontract", in, &balance) != nil || !balance.Result.Result || len(balance.Values) != 1 || !hashOK(balance.Values[0]) {
+		v, err := s.tokenBalance(ctx, node, address)
+		if err != nil {
 			return false
 		}
-		v, _ := new(big.Int).SetString(balance.Values[0], 16)
 		if v.Cmp(big.NewInt(n)) < 0 {
 			return false
 		}

@@ -35,6 +35,7 @@ The result should contain `"Available":"998"` and `"Reserved":"0"`. A second ide
 | Method and path | Key | Purpose |
 | --- | --- | --- |
 | `GET /health` | None | Check the HTTP process and database connection. |
+| `GET /ready` | None | Return 503 on pause, missing or failed worker checks, stale finalized blocks or inadequate asset coverage. |
 | `GET /v1/status` | Ops | Read the last indexed block, pause status, remaining inventory and pending counts. |
 | `PUT /v1/wallets/{owner}` | App | Get the current address or assign one. |
 | `GET /v1/wallets/{owner}` | App | Read the current address and balances. |
@@ -48,6 +49,7 @@ The result should contain `"Available":"998"` and `"Reserved":"0"`. A second ide
 | `GET /v1/operations/{id}/plan` | Ops | Read a live transfer awaiting a signature. |
 | `POST /v1/operations/{id}/signature` | Ops | Supply a recoverable `Signature` as 65 bytes of hexadecimal R, S and recovery ID. |
 | `POST /v1/operations/{id}/renew` | Ops | Supply the old transaction ID in `Expected` and an independent reconciliation reference in `Evidence`. |
+| `POST /v1/operations/{id}/retry` | Ops | Live only. Retry a failed sweep using its previous txid in `Expected` and case ID in `Evidence`. Identical retries return 200. |
 
 Include a single `Idempotency-Key` for deposit simulation, withdrawal, treasury and rotation. Use opaque IDs of 1 to 96 ASCII letters, digits, dots, underscores or hyphens, beginning with a letter or digit. Keys are unique per operation kind across a pool. A replay returns the same operation with its current state. Changed parameters return 409. Never generate a fresh key after a timeout.
 
@@ -69,3 +71,7 @@ Persist the last processed `Seq` after handling each event. Use that decimal str
 | `failed` | A finalized failed transaction released any withdrawal reserve. |
 
 Invalid input returns 400. Missing or incorrect credentials return 401. A missing resource or disabled route returns 404. Conflict or insufficient funds returns 409. Back off on 429. On 503 inspect service status and retry the original request with the same key. While paused, wallet reads may return 404 and writes return 503. Keep the existing binding.
+
+Wallet GET, PUT and current rotations recheck custody in connected modes. Suppress the address on any error. A permanent permission quarantine returns 409. Stop displaying cached addresses immediately.
+
+Status includes `workers` keyed by scan, work and reconcile where applicable. Each entry has the last success time, current failure time and error code, and latest successful report. Alert on stale success, `quarantined`, unresolved `oversize`, `unmatched_outflows`, `failed_sweeps`, the total `unswept` base units and `oldest_pending_seconds`. Failed sweeps count toward age and unswept value. See [recovery](operations.md#recovery) for settlement and reconciliation limits.

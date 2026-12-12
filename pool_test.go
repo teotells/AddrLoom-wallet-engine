@@ -108,6 +108,14 @@ func TestWorkflow(t *testing.T) {
 	must(t, Pause(ctx, db, r.Pool, false))
 	issue(r, nil, ErrInput)
 	issue(r, func(context.Context, string, string) (Checkpoint, error) { return Checkpoint{}, ErrUnsafe }, ErrUnsafe)
+	// Pause must complete during inspection and prevent publication.
+	issue(r, func(ctx context.Context, pool, address string) (Checkpoint, error) {
+		short, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		must(t, Pause(short, db, pool, true))
+		return good(ctx, pool, address)
+	}, ErrPaused)
+	must(t, Pause(ctx, db, r.Pool, false))
 	a := issue(r, good, nil)
 	if !a.Current || a.Address != addr(0) || a.Owner != r.Owner {
 		t.Fatal("first issue")

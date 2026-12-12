@@ -115,16 +115,40 @@ func (s *Service) Handler() http.Handler {
 	route("GET /health", "", func(r *http.Request) (any, error) {
 		return map[string]string{"mode": s.Mode}, s.DB.Ping(r.Context())
 	})
+	route("GET /ready", "", func(r *http.Request) (any, error) {
+		var ready bool
+		e := s.DB.QueryRow(r.Context(), `SELECT NOT paused
+ AND ($1='observe' OR EXISTS(SELECT FROM loom.health WHERE stage='work' AND success>now()-interval '90 seconds' AND failure IS NULL))
+ AND ($1='demo' OR (b.stamp>now()-interval '2 minutes'
+ AND EXISTS(SELECT FROM loom.health WHERE stage='scan' AND success>now()-interval '90 seconds' AND failure IS NULL)
+ AND EXISTS(SELECT FROM loom.health WHERE stage='reconcile' AND success>now()-interval '6 minutes' AND failure IS NULL AND report->>'Deficit'='false')))
+ FROM loom.chain c JOIN addrloom.pools p ON c.pool=p.name JOIN loom.blocks b ON b.height=c.height`, s.Mode).Scan(&ready)
+		if e == nil && !ready {
+			e = unsafe
+		}
+		return map[string]string{"mode": s.Mode}, e
+	})
 	route("GET /v1/status", s.OpsKey, func(r *http.Request) (any, error) {
 		var out json.RawMessage
 		err := s.DB.QueryRow(r.Context(), `SELECT jsonb_build_object('mode',$1::text,'height',c.height,'last_block',b.stamp,'paused',p.paused,
     'free',(SELECT count(*) FROM addrloom.slots WHERE pool=c.pool AND state='free'),
-    'pending',(SELECT jsonb_object_agg(state,n) FROM (SELECT state,count(*) n FROM loom.operations WHERE state NOT IN ('confirmed','credited','failed','rejected') GROUP BY state) q))
+    'workers',(SELECT jsonb_object_agg(stage,to_jsonb(h)-'stage') FROM loom.health h),
+ 'quarantined',(SELECT count(*) FROM loom.quarantine),
+ 'oversize',(SELECT count(*) FROM loom.oversize WHERE txid||'.'||log_index NOT IN (SELECT reference FROM loom.returns)),
+ 'unmatched_outflows',(SELECT count(*) FROM loom.outflows WHERE txid NOT IN (SELECT txid FROM loom.returns)),
+ 'failed_sweeps',(SELECT count(*) FROM loom.operations WHERE kind='sweep' AND state='failed'),
+ 'unswept',(SELECT coalesce(sum(amount),0)::text FROM loom.operations WHERE kind='sweep' AND state<>'confirmed'),
+ 'oldest_pending_seconds',(SELECT extract(epoch from now()-min(created))::bigint FROM loom.operations WHERE (kind<>'deposit' OR reference NOT IN (SELECT reference FROM loom.returns)) AND state NOT IN ('confirmed','credited','rejected') AND (state<>'failed' OR kind='sweep')),
+ 'pending',(SELECT jsonb_object_agg(state,n) FROM (SELECT state,count(*) n FROM loom.operations WHERE (kind<>'deposit' OR reference NOT IN (SELECT reference FROM loom.returns)) AND state NOT IN ('confirmed','credited','failed','rejected') GROUP BY state) q))
     FROM loom.chain c JOIN addrloom.pools p ON p.name=c.pool JOIN loom.blocks b ON b.height=c.height`, s.Mode).Scan(&out)
 		return out, err
 	})
 	route("PUT /v1/wallets/{owner}", s.AppKey, func(r *http.Request) (any, error) {
-		return addrloom.GetOrCreate(r.Context(), s.DB, s.Network.Pool, r.PathValue("owner"), s.inspect)
+		a, e := addrloom.GetOrCreate(r.Context(), s.DB, s.Network.Pool, r.PathValue("owner"), s.inspect)
+		if e == nil {
+			e = s.checkWallet(r.Context(), a.Owner, a.Address)
+		}
+		return a, e
 	})
 	route("GET /v1/wallets/{owner}", s.AppKey, func(r *http.Request) (any, error) {
 		var b struct{ Address, Available, Reserved string }
@@ -132,6 +156,9 @@ func (s *Service) Handler() http.Handler {
    coalesce((SELECT units::text FROM loom.balances WHERE account='available/'||$2),'0'),
    coalesce((SELECT units::text FROM loom.balances WHERE account='reserved/'||$2),'0')
    FROM addrloom.slots JOIN addrloom.pools ON pool=name WHERE pool=$1 AND owner_id=$2 AND state='current' AND NOT paused`, s.Network.Pool, r.PathValue("owner")).Scan(&b.Address, &b.Available, &b.Reserved)
+		if err == nil {
+			err = s.checkWallet(r.Context(), r.PathValue("owner"), b.Address)
+		}
 		return b, err
 	})
 	route("POST /v1/wallets/{owner}/rotate", s.OpsKey, func(r *http.Request) (any, error) {
@@ -139,7 +166,11 @@ func (s *Service) Handler() http.Handler {
 		if body(r, &x) != nil || x.Expected == "" {
 			return nil, invalid
 		}
-		return addrloom.Issue(r.Context(), s.DB, addrloom.Request{Pool: s.Network.Pool, Owner: r.PathValue("owner"), ID: requestKey(r), Expected: x.Expected, Reason: x.Reason, Actor: x.Actor, Target: x.Target}, s.inspect)
+		a, e := addrloom.Issue(r.Context(), s.DB, addrloom.Request{Pool: s.Network.Pool, Owner: r.PathValue("owner"), ID: requestKey(r), Expected: x.Expected, Reason: x.Reason, Actor: x.Actor, Target: x.Target}, s.inspect)
+		if e == nil && a.Current {
+			e = s.checkWallet(r.Context(), a.Owner, a.Address)
+		}
+		return a, e
 	})
 	route("GET /v1/operations/{id}", s.AppKey, func(r *http.Request) (any, error) {
 		return read(s.DB.QueryRow(r.Context(), "SELECT "+columns+" FROM loom.operations WHERE id=$1", r.PathValue("id")))
@@ -207,6 +238,13 @@ func (s *Service) Handler() http.Handler {
 			return s.simulate(r.Context(), x.Owner, requestKey(r), x.Amount)
 		})
 	} else {
+		route("POST /v1/operations/{id}/retry", s.OpsKey, func(r *http.Request) (any, error) {
+			var x struct{ Expected, Evidence string }
+			if body(r, &x) != nil {
+				return nil, invalid
+			}
+			return struct{}{}, s.retrySweep(r.Context(), r.PathValue("id"), x.Expected, x.Evidence)
+		})
 		route("POST /v1/operations/{id}/renew", s.OpsKey, func(r *http.Request) (any, error) {
 			var x struct{ Expected, Evidence string }
 			if body(r, &x) != nil {

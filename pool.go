@@ -166,87 +166,104 @@ func Issue(ctx context.Context, db *pgxpool.Pool, r Request, inspect Inspector) 
 	if inspect == nil || r.Target != "" && (!validAddress(r.Target) || r.Target == r.Expected) || r.Expected != "" && !validAddress(r.Expected) {
 		return Assignment{}, ErrInput
 	}
-	var a Assignment
-	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		// Serialize changes per pool, including pause and recovery. Separate pools can issue concurrently.
-		var paused bool
-		var height int64
-		var hash string
-		err := tx.QueryRow(ctx, "SELECT paused,height,hash FROM addrloom.pools WHERE name=$1 FOR UPDATE", r.Pool).Scan(&paused, &height, &hash)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrUnknown
-		}
-		if err != nil {
-			return err
-		}
-		if paused {
-			return ErrPaused
-		}
-		var actor, reason string
-		var targeted bool
-		err = tx.QueryRow(ctx, "SELECT "+columns+",actor,reason,targeted FROM addrloom.slots WHERE pool=$1 AND request_id=$2", r.Pool, r.ID).Scan(append(a.fields(), &actor, &reason, &targeted)...)
-		if err == nil {
-			if a.Owner != r.Owner || a.Previous != r.Expected || targeted != (r.Target != "") || targeted && r.Target != a.Address || r.Actor != actor || r.Reason != reason {
-				return ErrConflict
+	// Inspect with no open transaction. Repeat every check under the pool lock
+	// before publishing, including candidate, replay, pause and checkpoint.
+	var inspected string
+	var tip Checkpoint
+	for {
+		var candidate string
+		var a Assignment
+		err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			// Serialize changes per pool, including pause and recovery. Separate pools can issue concurrently.
+			var paused bool
+			var height int64
+			var hash string
+			err := tx.QueryRow(ctx, "SELECT paused,height,hash FROM addrloom.pools WHERE name=$1 FOR UPDATE", r.Pool).Scan(&paused, &height, &hash)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrUnknown
 			}
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		var old string
-		err = tx.QueryRow(ctx, "SELECT address FROM addrloom.slots WHERE pool=$1 AND owner_id=$2 AND state='current'", r.Pool, r.Owner).Scan(&old)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if old != r.Expected {
-			return ErrStale
-		}
-		var next string
-		var proof []byte
-		err = tx.QueryRow(ctx, `SELECT address,proof FROM addrloom.slots WHERE pool=$1 AND state='free'
-     AND ($2='' OR address=$2) ORDER BY position LIMIT 1 FOR UPDATE`, r.Pool, r.Target).Scan(&next, &proof)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrEmpty
-		}
-		if err != nil {
-			return err
-		}
-		if !validProof(r.Pool, next, proof) {
-			return ErrProof
-		}
-		tip, err := inspect(ctx, r.Pool, next)
-		if err != nil || tip.Height < 1 || tip.Height < height || !hashPattern.MatchString(tip.Hash) || tip.Height == height && tip.Hash != hash {
-			return ErrUnsafe
-		}
-		var now time.Time
-		if err = tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
-			return err
-		}
-		if age := now.Sub(tip.Time); age > 2*time.Minute || age < -15*time.Second {
-			return ErrUnsafe
-		}
-		if old != "" {
-			tag, err := tx.Exec(ctx, "UPDATE addrloom.slots SET state='former' WHERE address=$1 AND state='current'", old)
 			if err != nil {
 				return err
 			}
-			if tag.RowsAffected() != 1 {
+			if paused {
+				return ErrPaused
+			}
+			var actor, reason string
+			var targeted bool
+			err = tx.QueryRow(ctx, "SELECT "+columns+",actor,reason,targeted FROM addrloom.slots WHERE pool=$1 AND request_id=$2", r.Pool, r.ID).Scan(append(a.fields(), &actor, &reason, &targeted)...)
+			if err == nil {
+				if a.Owner != r.Owner || a.Previous != r.Expected || targeted != (r.Target != "") || targeted && r.Target != a.Address || r.Actor != actor || r.Reason != reason {
+					return ErrConflict
+				}
+				return nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			var old string
+			err = tx.QueryRow(ctx, "SELECT address FROM addrloom.slots WHERE pool=$1 AND owner_id=$2 AND state='current'", r.Pool, r.Owner).Scan(&old)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if old != r.Expected {
 				return ErrStale
 			}
-		}
-		_, err = tx.Exec(ctx, "UPDATE addrloom.pools SET height=$2,hash=$3 WHERE name=$1", r.Pool, tip.Height, tip.Hash)
-		if err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, `UPDATE addrloom.slots SET state='current',owner_id=$2,request_id=$3,actor=$4,
+			var next string
+			var proof []byte
+			err = tx.QueryRow(ctx, `SELECT address,proof FROM addrloom.slots WHERE pool=$1 AND state='free'
+     AND ($2='' OR address=$2) ORDER BY position LIMIT 1 FOR UPDATE`, r.Pool, r.Target).Scan(&next, &proof)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrEmpty
+			}
+			if err != nil {
+				return err
+			}
+			if !validProof(r.Pool, next, proof) {
+				return ErrProof
+			}
+			if inspected != next {
+				candidate = next
+				return nil
+			}
+			if tip.Height < 1 || tip.Height < height || !hashPattern.MatchString(tip.Hash) || tip.Height == height && tip.Hash != hash {
+				return ErrUnsafe
+			}
+			var now time.Time
+			if err = tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+				return err
+			}
+			if age := now.Sub(tip.Time); age > 2*time.Minute || age < -15*time.Second {
+				return ErrUnsafe
+			}
+			if old != "" {
+				tag, err := tx.Exec(ctx, "UPDATE addrloom.slots SET state='former' WHERE address=$1 AND state='current'", old)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return ErrStale
+				}
+			}
+			_, err = tx.Exec(ctx, "UPDATE addrloom.pools SET height=$2,hash=$3 WHERE name=$1", r.Pool, tip.Height, tip.Hash)
+			if err != nil {
+				return err
+			}
+			return tx.QueryRow(ctx, `UPDATE addrloom.slots SET state='current',owner_id=$2,request_id=$3,actor=$4,
    reason=$5,previous=nullif($6,''),targeted=$7,height=$8,hash=$9,issued_at=$10 WHERE address=$1 AND state='free' RETURNING `+columns,
-			next, r.Owner, r.ID, r.Actor, r.Reason, old, r.Target != "", tip.Height, tip.Hash, now).Scan(a.fields()...)
-	})
-	if err != nil {
-		return Assignment{}, err
+				next, r.Owner, r.ID, r.Actor, r.Reason, old, r.Target != "", tip.Height, tip.Hash, now).Scan(a.fields()...)
+		})
+		if err != nil {
+			return Assignment{}, err
+		}
+		if candidate == "" {
+			return a, nil
+		}
+		inspected = candidate
+		tip, err = inspect(ctx, r.Pool, candidate)
+		if err != nil {
+			return Assignment{}, ErrUnsafe
+		}
 	}
-	return a, nil
 }
 
 // GetOrCreate is the customer-facing operation. It returns the latest address even

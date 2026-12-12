@@ -117,7 +117,7 @@ loom stats shop-test
 
 Set `EXPECTED` to the address returned before rotation. Append an optional free address as the final argument to either write command to select it explicitly. Otherwise allocation follows import order. Restrict explicit selection, rotations and pool controls to authenticated operators. The CLI trusts the database role. It does not authenticate the actor string.
 
-An identical request ID and payload replay the original successful assignment. A later rotation can make `Current` false on that result. Always use `Current` or `GetOrCreate` for the customer screen. Each pool serializes issuance, including the node calls (15-second timeout). Apply a caller deadline and rate limit. A slow or unusable first address blocks automatic selection. Investigate before placing a free address on permanent hold with `loom hold shop-test "$ADDRESS"`.
+An identical request ID and payload replay the original successful assignment. A later rotation can make `Current` false on that result. Always use `Current` or `GetOrCreate` for the customer screen. Node calls run outside transactions with a 15-second timeout. The allocator rechecks the candidate and pool under lock before assignment. Apply a caller deadline and rate limit. A slow or unusable first address blocks automatic selection. Investigate before placing a free address on permanent hold with `loom hold shop-test "$ADDRESS"`.
 
 | Result | Handling |
 | --- | --- |

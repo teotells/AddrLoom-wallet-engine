@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "AddrLoom wallet API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Private backend API. Each credential is scoped to the entire instance."
   },
   "paths": {
@@ -661,6 +661,86 @@
           }
         }
       }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Check pool, worker freshness, chain lag and asset coverage",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        }
+      }
+    },
+    "/v1/operations/{id}/retry": {
+      "post": {
+        "summary": "Retry a finalized failed sweep with the original txid and case evidence",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "OpsKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See docs/api.md for error handling"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "Expected": {
+                    "type": "string"
+                  },
+                  "Evidence": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Expected",
+                  "Evidence"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -714,6 +794,29 @@
             "additionalProperties": {
               "type": "integer"
             }
+          },
+          "quarantined": {
+            "type": "integer"
+          },
+          "oversize": {
+            "type": "integer"
+          },
+          "failed_sweeps": {
+            "type": "integer"
+          },
+          "unmatched_outflows": {
+            "type": "integer"
+          },
+          "oldest_pending_seconds": {
+            "type": "integer",
+            "nullable": true
+          },
+          "unswept": {
+            "type": "string"
+          },
+          "workers": {
+            "type": "object",
+            "nullable": true
           }
         },
         "required": [
@@ -722,7 +825,14 @@
           "last_block",
           "paused",
           "free",
-          "pending"
+          "pending",
+          "quarantined",
+          "oversize",
+          "failed_sweeps",
+          "unmatched_outflows",
+          "oldest_pending_seconds",
+          "unswept",
+          "workers"
         ],
         "additionalProperties": false
       },

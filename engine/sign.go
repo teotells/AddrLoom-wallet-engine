@@ -76,6 +76,15 @@ func (p Plan) signed(signature string) (string, error) {
 }
 
 func (s *Service) prepare(ctx context.Context, o Operation) error {
+	if s.Mode != "demo" {
+		var busy bool
+		if err := s.DB.QueryRow(ctx, "SELECT EXISTS(SELECT FROM loom.operations WHERE source=$1 AND state IN ('signing','submitted'))", o.Source).Scan(&busy); err != nil {
+			return err
+		}
+		if busy {
+			return nil
+		}
+	}
 	ok := s.Mode == "demo" || s.available(ctx, o, true)
 	return s.write(ctx, func(tx pgx.Tx) error {
 		var current string
@@ -106,6 +115,9 @@ func (s *Service) prepare(ctx context.Context, o Operation) error {
 			o.State = "submitted"
 			return finish(ctx, tx, o, true)
 		}
+		if err := s.canPay(ctx, tx, o.Source); err != nil {
+			return err
+		}
 		var block string
 		var stamp time.Time
 		if err := tx.QueryRow(ctx, "SELECT hash,stamp FROM loom.blocks ORDER BY height DESC LIMIT 1").Scan(&block, &stamp); err != nil {
@@ -119,7 +131,12 @@ func (s *Service) prepare(ctx context.Context, o Operation) error {
 		if e != nil {
 			return e
 		}
-		_, e = tx.Exec(ctx, "UPDATE loom.operations SET state='signing',plan=$2,txid=$3,updated=clock_timestamp() WHERE id=$1", o.ID, p, hex.EncodeToString(d[:]))
+		tag, e := tx.Exec(ctx, `UPDATE loom.operations SET state='signing',plan=$2,txid=$3,updated=clock_timestamp()
+ WHERE id=$1 AND NOT EXISTS(SELECT FROM loom.attempts WHERE txid=$3)
+ AND NOT EXISTS(SELECT FROM loom.expired WHERE txid=$3)`, o.ID, p, hex.EncodeToString(d[:]))
+		if e == nil && tag.RowsAffected() != 1 {
+			return conflict
+		}
 		return e
 	})
 }
@@ -150,35 +167,70 @@ func (s *Service) submit(ctx context.Context, id, signature string) error {
 
 // Broadcast only the exact persisted transaction. A timeout never releases a reservation.
 func (s *Service) broadcast(ctx context.Context, id string) error {
-	return s.write(ctx, func(tx pgx.Tx) error {
-		var p Plan
-		var signature, txid string
-		if err := tx.QueryRow(ctx, "SELECT plan,signature,txid FROM loom.operations WHERE state='submitted' AND id=$1", id).Scan(&p, &signature, &txid); err != nil {
+	ctx = context.WithValue(ctx, operationKey, id)
+	var p Plan
+	var signature, txid string
+	claim := random()
+	err := s.write(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `UPDATE loom.operations SET last_send=clock_timestamp()
+ WHERE id=$1 AND state='submitted' RETURNING plan,signature,txid`, id).Scan(&p, &signature, &txid); err != nil {
 			return err
 		}
-		if time.Now().UnixMilli() >= p.Timestamp+600000 {
-			return conflict
+		_, err := tx.Exec(ctx, "INSERT INTO loom.broadcasts(claim,operation,txid) VALUES($1,$2,$3)", claim, id, txid)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	outcome := "deferred"
+	defer func() {
+		// A crash leaves a NULL result. Both NULL and unknown require receipt reconciliation.
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if _, e := s.DB.Exec(save, `UPDATE loom.broadcasts SET outcome=$3 WHERE claim=$1 AND txid=$2 AND outcome IS NULL`, claim, txid, outcome); e != nil {
+			LogFailure(save, "save_broadcast", id, e)
 		}
-		wire, e := p.signed(signature)
-		if e != nil {
+	}()
+	if time.Now().UnixMilli() >= p.Timestamp+600000 {
+		return conflict
+	}
+	wire, e := p.signed(signature)
+	if e != nil {
+		return e
+	}
+	hash, _ := p.Digest()
+	if hex.EncodeToString(hash[:]) != txid || p.ID != id || p.Token != s.Network.Token || p.Genesis != s.Network.Genesis {
+		return unsafe
+	}
+	if e = s.custody(ctx, p.Source); e != nil {
+		return e
+	}
+	if !s.available(ctx, Operation{Source: p.Source, Amount: p.Amount}, false) {
+		return unsafe
+	}
+	// Revalidate after slow preflight. A pause cannot recall a send already authorized.
+	if e = s.write(ctx, func(tx pgx.Tx) error {
+		var valid bool
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM loom.operations WHERE id=$1 AND state='submitted' AND txid=$2 AND signature=$3 AND plan=$4 AND source=$5 AND destination=$6 AND amount=$7)`, id, txid, signature, p, p.Source, p.Destination, p.Amount).Scan(&valid); e != nil {
 			return e
 		}
-		hash, _ := p.Digest()
-		if hex.EncodeToString(hash[:]) != txid {
-			return unsafe
+		if !valid || time.Now().UnixMilli() >= p.Timestamp+600000 {
+			return conflict
 		}
-		if !s.available(ctx, Operation{Source: p.Source, Amount: p.Amount}, false) {
-			return unsafe
-		}
-		var reply struct {
-			Result bool
-			TxID   string
-		}
-		if e = s.post(ctx, s.Network.Nodes[0], "/wallet/broadcasthex", map[string]string{"transaction": wire}, &reply); e != nil || !reply.Result || reply.TxID != txid {
-			return unsafe
-		}
-		return nil
-	})
+		return s.canPay(ctx, tx, p.Source)
+	}); e != nil {
+		return e
+	}
+	var reply struct {
+		Result bool
+		TxID   string
+	}
+	outcome = "unknown"
+	if e = s.post(ctx, s.Network.Nodes[0], "/wallet/broadcasthex", map[string]string{"transaction": wire}, &reply); e != nil || !reply.Result || reply.TxID != txid {
+		return unsafe
+	}
+	outcome = "accepted"
+	return nil
 }
 
 func (s *Service) screen(ctx context.Context, o Operation) error {
@@ -208,7 +260,10 @@ func (s *Service) Work(ctx context.Context) error {
 	if s.Mode == "observe" {
 		return nil
 	}
-	rows, err := s.DB.Query(ctx, "SELECT "+columns+" FROM loom.operations WHERE state=ANY($1) AND (state='ready' OR updated<now()-interval '30 seconds') ORDER BY updated LIMIT 8", states)
+	rows, err := s.DB.Query(ctx, "SELECT "+columns+` FROM loom.operations o WHERE state=ANY($1)
+ AND (state='ready' OR (state='submitted' AND last_send IS NULL) OR updated<now()-interval '30 seconds')
+ AND (state NOT IN ('ready','resources') OR NOT EXISTS(SELECT FROM loom.operations i WHERE i.source=o.source AND i.state IN ('signing','submitted')))
+ ORDER BY updated LIMIT 8`, states)
 	if err != nil {
 		return err
 	}
@@ -218,6 +273,7 @@ func (s *Service) Work(ctx context.Context) error {
 	}
 	var problem error
 	for _, o := range ops {
+		ctx := context.WithValue(ctx, operationKey, o.ID)
 		tag, e := s.DB.Exec(ctx, `UPDATE loom.operations SET updated=clock_timestamp()
  WHERE id=$1 AND state=$2 AND updated=$3 AND EXISTS(SELECT FROM addrloom.pools WHERE name=$4 AND NOT paused)`, o.ID, o.State, o.Updated, s.Network.Pool)
 		if e != nil {
@@ -235,6 +291,7 @@ func (s *Service) Work(ctx context.Context) error {
 			e = s.prepare(ctx, o)
 		}
 		if e != nil {
+			LogFailure(ctx, "work", o.ID, e)
 			problem = e
 		}
 	}
@@ -261,7 +318,32 @@ func (s *Service) renew(ctx context.Context, id, expected, evidence string) erro
 		if tag.RowsAffected() != 1 {
 			return conflict
 		}
-		_, e = tx.Exec(ctx, "UPDATE loom.operations SET state='ready',txid=NULL,plan=NULL,signature=NULL,updated=clock_timestamp() WHERE id=$1", id)
+		_, e = tx.Exec(ctx, "UPDATE loom.operations SET state='ready',txid=NULL,plan=NULL,signature=NULL,last_send=NULL,updated=clock_timestamp() WHERE id=$1", id)
+		return e
+	})
+}
+
+// retrySweep requires a finalized failure. An ambiguous send can only be rebroadcast or renewed.
+func (s *Service) retrySweep(ctx context.Context, id, expected, evidence string) error {
+	if !hashOK(expected) || !tron.ID.MatchString(evidence) {
+		return invalid
+	}
+	return s.write(ctx, func(tx pgx.Tx) error {
+		var replay bool
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM loom.retries JOIN loom.attempts USING(txid)
+ WHERE txid=$1 AND operation=$2 AND evidence=$3)`, expected, id, evidence).Scan(&replay); e != nil || replay {
+			return e
+		}
+		tag, e := tx.Exec(ctx, `UPDATE loom.operations SET state='ready',plan=NULL,signature=NULL,txid=NULL,last_send=NULL,updated=clock_timestamp()
+ WHERE id=$1 AND kind='sweep' AND state='failed' AND txid=$2
+ AND EXISTS(SELECT FROM loom.attempts WHERE txid=$2 AND operation=$1 AND outcome='failed')`, id, expected)
+		if e != nil {
+			return e
+		}
+		if tag.RowsAffected() != 1 {
+			return conflict
+		}
+		_, e = tx.Exec(ctx, "INSERT INTO loom.retries(txid,evidence) VALUES($1,$2)", expected, evidence)
 		return e
 	})
 }

@@ -14,4 +14,5 @@
 !engine/
 !engine/*.go
 !engine/schema.sql
+!engine/upgrade.sql
 **/*_test.go

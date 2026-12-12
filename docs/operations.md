@@ -17,7 +17,7 @@ Use one database per environment, network, token and tenant. Create a restricted
 
 ```sh
 psql -X -c '\conninfo'
-psql -X -1 -v ON_ERROR_STOP=1 -f schema.sql -f grants.sql -f engine/schema.sql -f engine/grants.sql
+psql -X -1 -v ON_ERROR_STOP=1 -f schema.sql -f grants.sql -f engine/schema.sql -f engine/upgrade.sql -f engine/grants.sql
 ```
 
 [Prepare and import inventory](guide.md#2-prepare-a-batch-offline) with the operator role. Leave the pool paused during setup. Use dedicated hot and cold accounts outside the inventory. Verify independent backups, control of the keys and the ability to activate accounts. The service assumes single-key custody. It does not activate accounts, manage multisig or buy TRX.
@@ -97,3 +97,36 @@ age -d -i recovery.identity keys.age | loomsign plan.json "$APPROVED_TXID" > sig
 - A missed signing window or unresolved submission can block its source. Verify absence on the finalized chain independently. Only then call `renew` with the exact previous transaction ID and case reference. The scanned block time and database clock must both be over twelve minutes past plan creation. Renewal archives the old ID and keeps the original reserve. An unexpected late match halts indexing.
 
 See also [TRON integration](https://developers.tron.network/docs/exchangewallet-integrate-with-the-tron-network), [resource reporting](https://developers.tron.network/reference/getaccountresource), [receipt format](https://developers.tron.network/reference/gettransactioninfobyblocknum), [transaction protocol](https://github.com/tronprotocol/protocol/blob/master/core/Tron.proto).
+
+## Recovery
+
+### Upgrade and rollback
+
+From 3f662bb, disable ingress and signing, pause the pool, stop every daemon, and verify a restorable backup of both schemas. With the migration owner on the intended database run once:
+
+```sh
+psql -X -1 -v ON_ERROR_STOP=1 -f engine/upgrade.sql -f engine/grants.sql
+```
+
+The migration archives existing final plans. Earlier renewals retain only the data already in `loom.expired`. Replace all binaries together. For an old disposable sandbox, use a fresh Compose project. Test the new binary against a restored copy before cutover. Roll back using the saved database and previous binary only before accepting further writes. After that point use the incident restore process in SECURITY.md and reconcile every later transaction.
+
+### Monitoring and asset coverage
+
+One daemon runs scan, work and reconciliation independently. Use /health for liveness and /ready for traffic. Read /v1/status even during a pause. The scanner can be behind even when polling succeeds. Check last_block against UTC. Alert if scan or work has no success for 90 seconds, or the cursor is two minutes old. Keep one unresolved payment per source. Set a queue age budget and measure throughput on the intended network before raising volume.
+
+The reconciliation loop gets four minutes per pass and waits a minute between passes. It compares both providers for treasury and assigned or funded inventory addresses, including former ones. Quarantined assets are excluded. Report amounts use decimal strings. Surplus equals sampled assets less available balances, reserves and uncredited receipts including unresolved oversized transfers. Fees and gross in-flight volume are shown separately. Do not add in-flight withdrawals to reserves twice. Missing treasury control or a negative surplus blocks credit, new plans and broadcast. These actions also require a successful report less than six minutes old. A later healthy report clears the coverage block. Investigate every failed check immediately.
+
+Providers serve moving finalized state. Sequential balance reads can straddle a transfer, miss a deficit or briefly double-count assets. Reconcile independently at one finalized height with writers stopped for any incident, unexplained delta or provider disagreement. The pass is linear in address count. Measure its duration before expanding inventory. A successful permissions check cannot detect a copied key. Rotate quarantined customer addresses, preserve former ownership and investigate the remaining funds offline.
+
+### Incident checklist
+
+1. Stop ingress and the signer, revoke its access to plan delivery, pause the pool and stop all daemons. A pause cannot recall authorized network calls or signatures. Inventory signing and submitted txids, broadcasts with unknown or missing outcomes and outstanding reserves. Check both providers independently through expiry.
+2. Preserve provider evidence and database snapshots. For a missed block, compare the last common finalized hash, then replay from a consistent pre-gap backup in isolation with signing and broadcast disabled. Compare txid and log index, assignment boundaries, movements, returns and all later signatures before promoting a recovered database. Never advance the cursor by hand. Reapply the inventory protection in SECURITY.md. For a missed API event replay from the last durable sequence.
+3. For an ambiguous broadcast preserve the reserve. For expired plans follow the renewal rules above. For a finalized failed sweep check the cause and source balance, restore resources, then call the retry endpoint with the failed txid and case evidence. Check loom.attempts and loom.retries. This creates a new plan for the original sweep without posting another credit.
+4. Review held, rejected and oversized receipts against ownership, sanctions, sender and contract evidence. Keep disputed funds segregated and uncredited. Never assume a sending exchange or contract accepts returns. If independently approved for an exact return to the original external source, use a separate controlled signing process with the daemon's signer disabled. Verify finality and let the scanner index the reverse transfer. Pause and stop again. As the database maintenance owner run `loom record-return POOL DEPOSIT_TXID.LOG_INDEX RETURN_TXID EVIDENCE`. The command requires the deposit to have been indexed after the upgrade, checks a reverse transfer in a later finalized block and stores a unique settlement reference without changing the original decision. Check loom.returns before retrying. Other destinations, partial returns and non-returnable funds require separate case handling.
+5. For treasury rotation, drain outstanding outbound work and failed sweeps first. Verify new addresses, keys and backups independently, migrate treasury funds under dual control and verify final balances. Pause and stop. Run `loom change-treasury POOL OLD_HOT OLD_COLD NEW_HOT NEW_COLD EVIDENCE` as maintenance owner. Verify loom.treasury_changes and update both service and signer configuration. Keep monitoring the former accounts independently. This command changes identity only.
+6. Restart with ingress and signing disabled. Resume scanning, verify fresh reconciliation and readiness, then restore signing and traffic. Preserve sanitized logs and case references.
+
+### Test network acceptance
+
+Use isolated test credentials and a funded test contract with two independent providers. Record the commit, genesis, contract, anchor, addresses, block heights and txids. Exercise activation, deposit and duplicate approval, sweep and withdrawal. On a controlled test asset rehearse a finalized failure and sweep retry. Interrupt the broadcast response and restart. Verify identical signed bytes and one reservation. Let a separate unsigned plan expire and renew only after the documented absence checks. Compare ledger, balances, receipts, old and new txids, and backup restoration. Require independent sign-off on these records before accepting customer funds.

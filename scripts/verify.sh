@@ -57,17 +57,33 @@ PGUSER=loom_app go test -count=1 -tags grants -run '^TestGrants$' .
 createdb walletcheck
 (
   export PGDATABASE=walletcheck
-  for migration in schema.sql grants.sql engine/schema.sql engine/grants.sql; do
+  for migration in schema.sql grants.sql engine/schema.sql engine/upgrade.sql engine/grants.sql; do
     psql -X -q -1 -v ON_ERROR_STOP=1 -f "$migration"
   done
   "$d/loom" import demo "$d/batch/public.list" "$(awk '{print $2}' "$d/pin")"
   "$d/loom" resume demo
-  PGUSER=loom_app go test -count=1 -race -v ./engine
+  createdb -T walletcheck renewcheck
+  PGDATABASE=renewcheck PGUSER=loom_app go test -count=2 -race -cover -run "^TestRenewal$" -v ./engine
+  PGUSER=loom_app go test -count=1 -race -cover -shuffle=on -v ./engine
 )
 createdb restored
 pg_dump --no-owner | psql -X -q -v ON_ERROR_STOP=1 -d restored >/dev/null
 PGDATABASE=restored go test -count=1 -tags restore -run '^TestRestore$' .
 echo 'Verified with a disposable PostgreSQL cluster'
+# Maintenance is only possible with the operator role while paused.
+(
+  export PGDATABASE=walletcheck
+  read -r hot cold < <(psql -XAt -F ' ' -c "SELECT split_part(identity,'/',4),split_part(identity,'/',5) FROM loom.chain")
+  ref=$(psql -XAt -c "SELECT txid||'.'||log_index FROM loom.oversize")
+  ret=$(psql -XAt -c "SELECT txid FROM loom.outflows")
+  if "$d/loom" record-return demo "$ref" "$ret" case1 2>/dev/null; then exit 1; fi
+  "$d/loom" pause demo
+  if PGUSER=loom_app "$d/loom" record-return demo "$ref" "$ret" case1 2>/dev/null; then exit 1; fi
+  "$d/loom" record-return demo "$ref" "$ret" case1
+  if "$d/loom" record-return demo "$ref" "$ret" case2 2>/dev/null; then exit 1; fi
+  "$d/loom" change-treasury demo "$hot" "$cold" "$cold" "$hot" case3
+  psql -XAt -c 'SELECT count(*) FROM loom.treasury_changes' | grep -qx 1
+)
 createdb walletrestore
 pg_dump -d walletcheck --no-owner | psql -X -q -v ON_ERROR_STOP=1 -d walletrestore >/dev/null
 psql -X -At -d walletrestore -c "SELECT units FROM loom.balances WHERE account='available/owner'" | grep -qx 395

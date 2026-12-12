@@ -16,7 +16,12 @@ import (
 )
 
 //go:embed schema.sql
-var Schema string
+var baseSchema string
+
+//go:embed upgrade.sql
+var upgrade string
+
+var Schema = baseSchema + upgrade
 
 type Config struct {
 	Mode, AppKey, OpsKey                              string
@@ -143,6 +148,17 @@ func (s *Service) decide(ctx context.Context, id, decision, evidence string, pro
 	if !tron.ID.MatchString(evidence) || (decision != "approve" && decision != "reject") || provider != (s.RiskURL != "") {
 		return o, invalid
 	}
+	if decision == "approve" && s.Mode != "demo" {
+		prior, e := read(s.DB.QueryRow(ctx, "SELECT "+columns+" FROM loom.operations WHERE id=$1", id))
+		if e != nil {
+			return o, e
+		}
+		if prior.Kind == "deposit" && prior.State == "review" {
+			if e = s.custody(context.WithValue(ctx, operationKey, id), prior.Destination); e != nil {
+				return o, e
+			}
+		}
+	}
 	err = s.write(ctx, func(tx pgx.Tx) error {
 		var e error
 		o, e = read(tx.QueryRow(ctx, "SELECT "+columns+" FROM loom.operations WHERE id=$1", id))
@@ -159,6 +175,9 @@ func (s *Service) decide(ctx context.Context, id, decision, evidence string, pro
 		switch o.Kind {
 		case "deposit":
 			if decision == "approve" {
+				if e = s.canPay(ctx, tx, o.Destination); e != nil {
+					return e
+				}
 				next = "credited"
 				if e = move(ctx, tx, id, "credit", "chain", "available/"+o.Owner, o.Amount-o.Fee); e != nil {
 					return e
@@ -233,7 +252,7 @@ func (s *Service) receive(ctx context.Context, tx pgx.Tx, tip addrloom.Checkpoin
 	state := "held"
 	if valid && owner != "" && t.Amount >= s.Minimum && t.Amount > s.DepositFee && t.From != s.Hot && t.From != s.Cold {
 		var internal bool
-		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM addrloom.slots WHERE address=$1)", t.From).Scan(&internal); err != nil {
+		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM addrloom.slots WHERE address=$1) OR EXISTS(SELECT FROM loom.treasury_changes WHERE $1 IN (split_part(old_identity,'/',4),split_part(old_identity,'/',5)))", t.From).Scan(&internal); err != nil {
 			return Operation{}, err
 		}
 		if !internal {

@@ -38,6 +38,8 @@ func expect(t *testing.T, ok bool) {
 }
 
 type rpc struct {
+	blocked, unblock           chan struct{}
+	compromised                string
 	t                          *testing.T
 	height                     int64
 	stamp                      int64
@@ -62,13 +64,27 @@ func (m *rpc) RoundTrip(req *http.Request) (*http.Response, error) {
 	case "/wallet/gettransactioninfobyblocknum":
 		response = []receipt{m.r}
 	case "/wallet/getaccountresource":
+		if m.blocked != nil {
+			var q struct{ Address string }
+			must(m.t, json.NewDecoder(req.Body).Decode(&q))
+			if q.Address == m.hot {
+				close(m.blocked)
+				<-m.unblock
+				m.blocked = nil
+			}
+		}
 		energy := 500
 		if m.low {
 			energy = 0
 		}
 		response = map[string]int{"EnergyLimit": energy, "FreeNetLimit": 300}
 	case "/walletsolidity/getaccount":
-		response = map[string]string{"address": m.hot}
+		var q struct{ Address string }
+		must(m.t, json.NewDecoder(req.Body).Decode(&q))
+		response = map[string]string{"address": q.Address}
+		if q.Address == m.compromised {
+			response = map[string]any{"address": q.Address, "owner_permission": permission{Threshold: 2}}
+		}
 	case "/walletsolidity/triggerconstantcontract":
 		response = map[string]any{"result": map[string]bool{"result": true}, "constant_result": []string{fmt.Sprintf("%064x", 5000)}}
 	case "/wallet/broadcasthex":
@@ -110,7 +126,7 @@ func TestReceiptFilter(t *testing.T) {
 	expect(t, len(hits) == 0)
 	hits, e = transfers(r, l.Address)
 	must(t, e)
-	expect(t, len(hits) == 1 && hits[0].Amount == 100)
+	expect(t, len(hits) == 1 && hits[0].Amount.String() == "100")
 	r.Result = "FAILED"
 	_, e = transfers(r, l.Address)
 	expect(t, e != nil)
@@ -188,6 +204,10 @@ func TestFinalityAndRetry(t *testing.T) {
 	_, e = s.decide(ctx, dep.ID, "approve", "manual", false)
 	expect(t, e != nil)
 	m.badRisk = false
+	expect(t, errors.Is(s.screen(ctx, dep), conflict)) // no successful reconciliation yet
+	initial, e := s.Reconcile(ctx)
+	must(t, e)
+	s.Record(ctx, "reconcile", initial, nil)
 	must(t, s.screen(ctx, dep))
 	must(t, s.screen(ctx, dep))
 	balance := func(account string) string {
@@ -255,7 +275,25 @@ func TestFinalityAndRetry(t *testing.T) {
 	expect(t, e != nil)
 	must(t, s.submit(ctx, w.ID, signed.Signature))
 	expect(t, errors.Is(s.renew(ctx, w.ID, id, "early"), conflict))
-	expect(t, s.broadcast(ctx, w.ID) != nil)
+	// The first Work must send immediately. Stall its RPC while another
+	// withdrawal reserves funds, then reject that independent request.
+	entered := make(chan struct{})
+	m.blocked, m.unblock = entered, make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- s.Work(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first broadcast delayed")
+	}
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	independent, err := s.send(short, "withdraw", "owner", "independent", dest, 1)
+	cancel()
+	close(m.unblock)
+	must(t, err)
+	expect(t, <-done != nil)
+	_, e = s.decide(ctx, independent.ID, "reject", "test", true)
+	must(t, e)
 	// Restart with the same database after an ambiguous send.
 	restarted := Service{DB: db, Config: c}
 	must(t, restarted.Start(ctx))
@@ -291,11 +329,86 @@ func TestFinalityAndRetry(t *testing.T) {
 	ok, e = s.Scan(ctx)
 	must(t, e)
 	expect(t, ok && balance("available/owner") == "395" && balance("reserved/owner") == "0")
+	sw, e := read(db.QueryRow(ctx, "SELECT "+columns+" FROM loom.operations WHERE kind='sweep'"))
+	must(t, e)
+	expect(t, sw.State == "signing")
+	advance := func(r receipt) {
+		m.height++
+		m.parent, m.hash = m.hash, random()
+		m.stamp += 1000
+		r.BlockNumber = m.height
+		m.r = r
+		ok, e := s.Scan(ctx)
+		must(t, e)
+		expect(t, ok)
+	}
+	advance(receipt{ID: sw.TxID, Result: "FAILED"})
+	must(t, s.retrySweep(ctx, sw.ID, sw.TxID, "case"))
+	must(t, s.retrySweep(ctx, sw.ID, sw.TxID, "case"))
+	expect(t, errors.Is(s.retrySweep(ctx, sw.ID, sw.TxID, "other"), conflict))
+	must(t, s.Work(ctx))
+	var next string
+	must(t, db.QueryRow(ctx, "SELECT txid FROM loom.operations WHERE id=$1", sw.ID).Scan(&next))
+	expect(t, next != "" && next != sw.TxID)
+	r := receipt{ID: next, Log: []eventLog{event(c.Network.Token, sw.Source, c.Hot, 1000)}}
+	r.Receipt.Result = "SUCCESS"
+	advance(r)
+	var countAttempts int
+	must(t, db.QueryRow(ctx, "SELECT count(*) FROM loom.attempts WHERE operation=$1", sw.ID).Scan(&countAttempts))
+	expect(t, countAttempts == 2 && balance("available/owner") == "395" && balance("fees") == "5")
+	report, e := s.Reconcile(ctx)
+	must(t, e)
+	expect(t, report.(Report).Surplus == "14605")
+	s.Record(ctx, "reconcile", report, nil)
+	s.Record(ctx, "work", nil, unsafe)
+	s.Record(ctx, "work", nil, nil)
+	// An unrelated large transfer and a local one must both allow progress.
+	large := event(c.Network.Token, demoAddress(), demoAddress(), 1)
+	large.Data = strings.Repeat("f", 64)
+	own := event(c.Network.Token, demoAddress(), a.Address, 1)
+	own.Data = fmt.Sprintf("%064x", uint64(1)<<63)
+	r.ID = random()
+	r.Log = []eventLog{large, own, event(c.Network.Token, demoAddress(), a.Address, 25)}
+	advance(r)
+	var exact string
+	must(t, db.QueryRow(ctx, "SELECT amount::text FROM loom.oversize").Scan(&exact))
+	expect(t, exact == "9223372036854775808")
+	m.compromised = a.Address
+	request := func(path, key string) int {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		return w.Code
+	}
+	s.Record(ctx, "scan", true, nil)
+	expect(t, request("/ready", "") == 200)
+	expect(t, request("/v1/wallets/owner", c.AppKey) == 409)
+	m.compromised = ""
+	expect(t, request("/v1/wallets/owner", c.AppKey) == 409)
+	var pending string
+	must(t, db.QueryRow(ctx, "SELECT id::text FROM loom.operations WHERE state='review'").Scan(&pending))
+	_, e = s.decide(ctx, pending, "approve", "case", true)
+	expect(t, errors.Is(e, conflict))
+	report, e = s.Reconcile(ctx)
+	must(t, e)
+	expect(t, report.(Report).Deficit)
+	s.Record(ctx, "reconcile", report, nil)
+	expect(t, request("/v1/status", c.OpsKey) == 200)
+	expect(t, request("/ready", "") == 503)
+	must(t, db.QueryRow(ctx, "SELECT count(*) FROM loom.health WHERE success IS NOT NULL").Scan(&countAttempts))
+	expect(t, countAttempts == 3)
+	// Observe a manual return, without touching the customer ledger.
+	r.ID = random()
+	reverse := event(c.Network.Token, a.Address, account(own.Topics[1]), 1)
+	reverse.Data = own.Data
+	r.Log = []eventLog{reverse}
+	advance(r)
 }
 
 func TestRenewal(t *testing.T) {
-	// Exercise the expiry guard in TestFinalityAndRetry's disposable database.
-	if os.Getenv("PGDATABASE") != "walletcheck" || os.Getenv("PGUSER") != "loom_app" || os.Getenv("ADDRLOOM_TEST_DIR") == "" || os.Getenv("ADDRLOOM_TEST_DIR") != os.Getenv("PGHOST") {
+	// Exercise the expiry guard in an independent database.
+	if os.Getenv("PGDATABASE") != "renewcheck" || os.Getenv("PGUSER") != "loom_app" || os.Getenv("ADDRLOOM_TEST_DIR") == "" || os.Getenv("ADDRLOOM_TEST_DIR") != os.Getenv("PGHOST") {
 		t.Skip("requires temporary database")
 	}
 	ctx := t.Context()
@@ -304,8 +417,14 @@ func TestRenewal(t *testing.T) {
 	defer db.Close()
 	c := DemoConfig()
 	c.Mode = "live"
+	c.Hot, c.Cold, c.Network.Token = tron.Encode(bytes.Repeat([]byte{1}, 20)), tron.Encode(bytes.Repeat([]byte{2}, 20)), tron.Encode(bytes.Repeat([]byte{3}, 20))
+	c.Network.Genesis, c.Anchor.Hash = topic("test"), topic("anchor")
 	s := Service{DB: db, Config: c}
-	o, e := s.send(ctx, "refill", "treasury", "onetime", "", 10)
+	c.Network.Nodes = [2]addrloom.Node{{URL: "https://a.invalid"}, {URL: "https://b.invalid"}}
+	c.Energy, c.Bandwidth, c.FeeLimit = 1, 1, 1
+	s.Config = c
+	must(t, s.Start(ctx))
+	o, e := s.send(ctx, "refill", "treasury", random(), "", 10)
 	must(t, e)
 	expected := random()
 	_, e = db.Exec(ctx, `UPDATE loom.operations SET state='signing',txid=$2,plan=jsonb_build_object('Timestamp',$3::bigint) WHERE id=$1`, o.ID, expected, time.Now().Add(-20*time.Minute).UnixMilli())
@@ -316,4 +435,23 @@ func TestRenewal(t *testing.T) {
 	o, e = read(db.QueryRow(ctx, "SELECT "+columns+" FROM loom.operations WHERE id=$1", o.ID))
 	must(t, e)
 	expect(t, o.State == "ready" && o.TxID == "")
+}
+
+func TestTronWebVectors(t *testing.T) {
+	data, e := os.ReadFile("testdata/tronweb.json")
+	must(t, e)
+	var vectors []struct {
+		Plan                  Plan
+		TxID, Signature, Wire string
+	}
+	must(t, json.Unmarshal(data, &vectors))
+	expect(t, len(vectors) == 3)
+	for _, v := range vectors {
+		d, e := v.Plan.Digest()
+		must(t, e)
+		expect(t, hex.EncodeToString(d[:]) == v.TxID)
+		wire, e := v.Plan.signed(v.Signature)
+		must(t, e)
+		expect(t, wire == v.Wire)
+	}
 }

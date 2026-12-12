@@ -5,3 +5,8 @@ GRANT UPDATE (state, decision, evidence, txid, plan, signature, updated) ON loom
 GRANT UPDATE (height, hash) ON loom.chain TO loom_app;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA loom TO loom_app;
 GRANT INSERT ON loom.expired TO loom_app;
+GRANT UPDATE (last_send) ON loom.operations TO loom_app;
+GRANT INSERT ON loom.oversize, loom.quarantine, loom.attempts, loom.retries, loom.broadcasts, loom.health TO loom_app;
+GRANT UPDATE (outcome) ON loom.broadcasts TO loom_app;
+GRANT UPDATE (success,failure,error_code,report) ON loom.health TO loom_app;
+GRANT INSERT ON loom.outflows, loom.deposit_blocks TO loom_app;
